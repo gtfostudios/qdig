@@ -1,0 +1,19 @@
+[package]
+name = "qdig"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency, zero-copy Rust DNS query CLI modeled on dig"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gtfostudios/qdig"
+readme = "README.md"
+keywords = ["dns", "dig", "cli", "networking", "dnssec"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
