@@ -1,6 +1,6 @@
 //! Cross-platform default system DNS resolver discovery (zero `unsafe`).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::cli::IpVersion;
 
@@ -15,15 +15,15 @@ pub fn system_nameservers(ip_version: IpVersion) -> Vec<IpAddr> {
     });
     if found.is_empty() {
         match ip_version {
-            IpVersion::V6 => vec!["::1".parse().unwrap()],
+            IpVersion::V6 => vec![IpAddr::V6(Ipv6Addr::LOCALHOST)],
             IpVersion::Any | IpVersion::V4 => {
                 #[cfg(windows)]
                 {
-                    vec!["1.1.1.1".parse().unwrap()]
+                    vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
                 }
                 #[cfg(not(windows))]
                 {
-                    vec!["127.0.0.1".parse().unwrap()]
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
                 }
             }
         }

@@ -128,6 +128,7 @@ pub fn execute_query(cfg: &Config) -> Result<ExchangeResult, QdigError> {
         txid,
         &cfg.qname,
         cfg.qtype,
+        cfg.qclass,
         cfg.use_tcp,
         cfg.ignore_tc,
         cfg.udp_bufsize,
@@ -178,6 +179,7 @@ pub fn execute_trace(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
             txid,
             &cfg.qname,
             cfg.qtype,
+            cfg.qclass,
             cfg.use_tcp,
             cfg.ignore_tc,
             cfg.udp_bufsize,
@@ -249,6 +251,7 @@ fn query_targets(
     txid: u16,
     qname: &str,
     qtype: u16,
+    qclass: u16,
     use_tcp: bool,
     ignore_tc: bool,
     udp_bufsize: u16,
@@ -261,7 +264,7 @@ fn query_targets(
         for &(addr, ref label) in servers {
             let start = Instant::now();
             if use_tcp {
-                match exchange_tcp(addr, query, timeout) {
+                match exchange_tcp(addr, query, txid, qname, qtype, qclass, timeout) {
                     Ok(bytes) => {
                         return Ok(ExchangeResult {
                             bytes,
@@ -283,6 +286,7 @@ fn query_targets(
                 txid,
                 qname,
                 qtype,
+                qclass,
                 udp_bufsize,
                 timeout,
                 bind_addr,
@@ -290,15 +294,21 @@ fn query_targets(
                 Ok(bytes) => {
                     let is_tc = PacketView::parse(&bytes).is_ok_and(|p| p.header.tc);
                     if is_tc && !ignore_tc {
-                        if let Ok(tcp_bytes) = exchange_tcp(addr, query, timeout) {
-                            return Ok(ExchangeResult {
-                                bytes: tcp_bytes,
-                                server_addr: addr,
-                                server_label: label.clone(),
-                                proto: Proto::Tcp,
-                                elapsed: start.elapsed(),
-                                truncated_fallback: true,
-                            });
+                        match exchange_tcp(addr, query, txid, qname, qtype, qclass, timeout) {
+                            Ok(tcp_bytes) => {
+                                return Ok(ExchangeResult {
+                                    bytes: tcp_bytes,
+                                    server_addr: addr,
+                                    server_label: label.clone(),
+                                    proto: Proto::Tcp,
+                                    elapsed: start.elapsed(),
+                                    truncated_fallback: true,
+                                });
+                            }
+                            Err(e) => {
+                                last_err = format!("TCP fallback failed: {e}");
+                                continue;
+                            }
                         }
                     }
                     return Ok(ExchangeResult {
@@ -326,6 +336,7 @@ fn exchange_udp(
     txid: u16,
     qname: &str,
     qtype: u16,
+    qclass: u16,
     udp_bufsize: u16,
     timeout: Duration,
     bind_addr: Option<(IpAddr, u16)>,
@@ -334,9 +345,9 @@ fn exchange_udp(
         Some((ip, port)) => SocketAddr::new(ip, port),
         None => {
             if addr.is_ipv4() {
-                "0.0.0.0:0".parse().unwrap()
+                SocketAddr::from(([0, 0, 0, 0], 0))
             } else {
-                "[::]:0".parse().unwrap()
+                SocketAddr::from(([0u16; 8], 0))
             }
         }
     };
@@ -344,7 +355,7 @@ fn exchange_udp(
     sock.send_to(query, addr)
         .map_err(|e| QdigError::NoReply(e.to_string()))?;
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     let mut stack_buf = [0u8; 4096];
     let mut heap_buf;
     let recv_buf: &mut [u8] = if usize::from(udp_bufsize) > stack_buf.len() {
@@ -356,11 +367,17 @@ fn exchange_udp(
 
     // RFC 5452: ignore spoofed/stray packets whose TXID, QR, or Question does not match.
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(QdigError::NoReply("UDP timeout".into()));
-        }
-        let _ = sock.set_read_timeout(Some(deadline - now));
+        let rem = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(QdigError::NoReply("UDP timeout".into()));
+                }
+                dl - now
+            }
+            None => timeout,
+        };
+        let _ = sock.set_read_timeout(Some(rem));
         match sock.recv_from(recv_buf) {
             Ok((n, src)) => {
                 if src != addr {
@@ -368,7 +385,7 @@ fn exchange_udp(
                 }
                 let slice = &recv_buf[..n];
                 if let Ok(pkt) = PacketView::parse(slice) {
-                    if pkt.header.matches_id(txid) && pkt.matches_question(qname, qtype) {
+                    if pkt.header.matches_id(txid) && pkt.matches_question(qname, qtype, qclass) {
                         return Ok(slice.to_vec());
                     }
                 }
@@ -379,12 +396,34 @@ fn exchange_udp(
     }
 }
 
-fn exchange_tcp(addr: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8>, QdigError> {
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+fn exchange_tcp(
+    addr: SocketAddr,
+    query: &[u8],
+    txid: u16,
+    qname: &str,
+    qtype: u16,
+    qclass: u16,
+    timeout: Duration,
+) -> Result<Vec<u8>, QdigError> {
+    let deadline = Instant::now().checked_add(timeout);
+    let rem_time = || -> Result<Duration, QdigError> {
+        match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    Err(QdigError::NoReply("TCP timeout".into()))
+                } else {
+                    Ok(dl - now)
+                }
+            }
+            None => Ok(timeout),
+        }
+    };
+
+    let mut stream = TcpStream::connect_timeout(&addr, rem_time()?)
         .map_err(|e| QdigError::NoReply(e.to_string()))?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(rem_time()?));
 
     let len_prefix = (query.len() as u16).to_be_bytes();
     let mut frame = Vec::with_capacity(2 + query.len());
@@ -394,16 +433,26 @@ fn exchange_tcp(addr: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec
         .write_all(&frame)
         .map_err(|e| QdigError::NoReply(e.to_string()))?;
 
+    let _ = stream.set_read_timeout(Some(rem_time()?));
     let mut rlen_b = [0u8; 2];
     stream
         .read_exact(&mut rlen_b)
         .map_err(|e| QdigError::NoReply(e.to_string()))?;
     let rlen = usize::from(u16::from_be_bytes(rlen_b));
+    if rlen == 0 {
+        return Err(QdigError::NoReply("empty TCP DNS response".into()));
+    }
+    let _ = stream.set_read_timeout(Some(rem_time()?));
     let mut resp = vec![0u8; rlen];
-    if rlen > 0 {
-        stream
-            .read_exact(&mut resp)
-            .map_err(|e| QdigError::NoReply(e.to_string()))?;
+    stream
+        .read_exact(&mut resp)
+        .map_err(|e| QdigError::NoReply(e.to_string()))?;
+
+    let pkt = PacketView::parse(&resp)?;
+    if !pkt.header.matches_id(txid) || !pkt.matches_question(qname, qtype, qclass) {
+        return Err(QdigError::Protocol(
+            "TCP response does not match query TXID/question".into(),
+        ));
     }
     Ok(resp)
 }

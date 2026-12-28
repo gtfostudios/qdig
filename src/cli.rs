@@ -234,7 +234,10 @@ impl Config {
                     cfg.explicit_qtype = true;
                     saw_type = true;
                 }
-            } else if !saw_class && saw_name && parse_qclass(&arg).is_some() {
+            } else if !saw_class
+                && (!saw_name || !arg.contains('.'))
+                && parse_qclass(&arg).is_some()
+            {
                 cfg.qclass = parse_qclass(&arg).unwrap_or(CLASS_IN);
                 saw_class = true;
             } else if !saw_name {
@@ -431,7 +434,9 @@ fn parse_plus(cfg: &mut Config, raw: &str) -> Result<(), QdigError> {
             if !secs.is_finite() || secs <= 0.0 {
                 return Err(QdigError::Usage(format!("invalid +time: {v}")));
             }
-            cfg.timeout = Duration::from_secs_f64(secs);
+            let capped = secs.min(3600.0);
+            cfg.timeout = Duration::try_from_secs_f64(capped)
+                .map_err(|_| QdigError::Usage(format!("invalid +time: {v}")))?;
         }
         "tries" => {
             let v = val.ok_or_else(|| QdigError::Usage("+tries requires a count".into()))?;

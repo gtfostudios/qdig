@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use crate::cli::{Config, VERSION};
 use crate::enc::{format_ttl_units, format_when_now, hex_lower, json_escape};
 use crate::net::ExchangeResult;
-use crate::wire::{class_name, rcode_name, type_name, PacketView, RrView, TYPE_CNAME};
+use crate::wire::{class_name, rcode_name, type_name, PacketView, RrView, TYPE_CNAME, TYPE_RRSIG};
 
 /// Renders a single DNS exchange according to `cfg.display`.
 #[must_use]
@@ -152,8 +152,12 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
 fn render_short(cfg: &Config, pkt: &PacketView<'_>) -> String {
     let mut out = String::new();
     for rr in &pkt.answers {
-        // Print target type answers and CNAME hops (matching BIND9 dig +short).
-        if rr.rtype == cfg.qtype || rr.rtype == TYPE_CNAME || cfg.qtype == 255 {
+        // Print target type answers, CNAME hops, and RRSIG when +dnssec is active (matching BIND9 dig +short).
+        if rr.rtype == cfg.qtype
+            || rr.rtype == TYPE_CNAME
+            || cfg.qtype == 255
+            || (cfg.dnssec && rr.rtype == TYPE_RRSIG)
+        {
             let _ = writeln!(out, "{}", pkt.format_rdata(rr));
         }
     }

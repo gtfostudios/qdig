@@ -1,6 +1,6 @@
 # Install
 
-`qdig` has no Cargo dependencies and needs no external C DNS or TLS libraries. Any stable Rust toolchain (edition 2021) is enough.
+`qdig` has no Cargo dependencies and needs no external C DNS or TLS libraries. Rust 1.88 or newer (edition 2021) is required.
 
 ## Build From Source (Linux / macOS)
 
