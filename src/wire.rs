@@ -3,8 +3,10 @@
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::crypto::{ct_eq, TsigAlg, TsigKey};
 use crate::enc::{base32hex_encode, base64_encode, format_dnssec_timestamp, hex_lower, hex_upper};
 use crate::error::QdigError;
+use crate::idna::domain_to_ascii;
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_NS: u16 = 2;
@@ -14,7 +16,9 @@ pub const TYPE_PTR: u16 = 12;
 pub const TYPE_HINFO: u16 = 13;
 pub const TYPE_MX: u16 = 15;
 pub const TYPE_TXT: u16 = 16;
+pub const TYPE_RP: u16 = 17;
 pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_LOC: u16 = 29;
 pub const TYPE_SRV: u16 = 33;
 pub const TYPE_NAPTR: u16 = 35;
 pub const TYPE_OPT: u16 = 41;
@@ -26,10 +30,17 @@ pub const TYPE_DNSKEY: u16 = 48;
 pub const TYPE_NSEC3: u16 = 50;
 pub const TYPE_NSEC3PARAM: u16 = 51;
 pub const TYPE_TLSA: u16 = 52;
+pub const TYPE_SMIMEA: u16 = 53;
+pub const TYPE_CSYNC: u16 = 62;
+pub const TYPE_ZONEMD: u16 = 63;
 pub const TYPE_SVCB: u16 = 64;
 pub const TYPE_HTTPS: u16 = 65;
 pub const TYPE_SPF: u16 = 99;
+pub const TYPE_TSIG: u16 = 250;
+pub const TYPE_IXFR: u16 = 251;
+pub const TYPE_AXFR: u16 = 252;
 pub const TYPE_ANY: u16 = 255;
+pub const TYPE_URI: u16 = 256;
 pub const TYPE_CAA: u16 = 257;
 
 pub const CLASS_IN: u16 = 1;
@@ -39,6 +50,7 @@ pub const CLASS_ANY: u16 = 255;
 
 const OPT_NSID: u16 = 3;
 const OPT_ECS: u16 = 8;
+const OPT_COOKIE: u16 = 10;
 const OPT_EDE: u16 = 15;
 
 const MAX_POINTER_JUMPS: usize = 128;
@@ -55,7 +67,9 @@ pub fn parse_qtype(s: &str) -> Option<u16> {
         "HINFO" => Some(TYPE_HINFO),
         "MX" => Some(TYPE_MX),
         "TXT" => Some(TYPE_TXT),
+        "RP" => Some(TYPE_RP),
         "AAAA" => Some(TYPE_AAAA),
+        "LOC" => Some(TYPE_LOC),
         "SRV" => Some(TYPE_SRV),
         "NAPTR" => Some(TYPE_NAPTR),
         "OPT" => Some(TYPE_OPT),
@@ -67,10 +81,17 @@ pub fn parse_qtype(s: &str) -> Option<u16> {
         "NSEC3" => Some(TYPE_NSEC3),
         "NSEC3PARAM" => Some(TYPE_NSEC3PARAM),
         "TLSA" => Some(TYPE_TLSA),
+        "SMIMEA" => Some(TYPE_SMIMEA),
+        "CSYNC" => Some(TYPE_CSYNC),
+        "ZONEMD" => Some(TYPE_ZONEMD),
         "SVCB" => Some(TYPE_SVCB),
         "HTTPS" => Some(TYPE_HTTPS),
         "SPF" => Some(TYPE_SPF),
+        "TSIG" => Some(TYPE_TSIG),
+        "IXFR" => Some(TYPE_IXFR),
+        "AXFR" => Some(TYPE_AXFR),
         "ANY" | "*" => Some(TYPE_ANY),
+        "URI" => Some(TYPE_URI),
         "CAA" => Some(TYPE_CAA),
         other => other
             .strip_prefix("TYPE")
@@ -90,7 +111,9 @@ pub fn type_name(t: u16) -> String {
         TYPE_HINFO => "HINFO".into(),
         TYPE_MX => "MX".into(),
         TYPE_TXT => "TXT".into(),
+        TYPE_RP => "RP".into(),
         TYPE_AAAA => "AAAA".into(),
+        TYPE_LOC => "LOC".into(),
         TYPE_SRV => "SRV".into(),
         TYPE_NAPTR => "NAPTR".into(),
         TYPE_OPT => "OPT".into(),
@@ -102,10 +125,17 @@ pub fn type_name(t: u16) -> String {
         TYPE_NSEC3 => "NSEC3".into(),
         TYPE_NSEC3PARAM => "NSEC3PARAM".into(),
         TYPE_TLSA => "TLSA".into(),
+        TYPE_SMIMEA => "SMIMEA".into(),
+        TYPE_CSYNC => "CSYNC".into(),
+        TYPE_ZONEMD => "ZONEMD".into(),
         TYPE_SVCB => "SVCB".into(),
         TYPE_HTTPS => "HTTPS".into(),
         TYPE_SPF => "SPF".into(),
+        TYPE_TSIG => "TSIG".into(),
+        TYPE_IXFR => "IXFR".into(),
+        TYPE_AXFR => "AXFR".into(),
         TYPE_ANY => "ANY".into(),
+        TYPE_URI => "URI".into(),
         TYPE_CAA => "CAA".into(),
         other => format!("TYPE{other}"),
     }
@@ -208,6 +238,32 @@ pub struct QuerySpec<'a> {
     pub do_bit: bool,
     pub nsid: bool,
     pub subnet: Option<ClientSubnet>,
+    pub cookie: Option<&'a [u8]>,
+}
+
+/// Applies DNS 0x20 ASCII letter case randomization using a caller-supplied entropy seed.
+#[must_use]
+pub fn randomize_qname_case(qname: &str, mut seed: u64) -> String {
+    let mut out = String::with_capacity(qname.len());
+    for b in qname.bytes() {
+        if b.is_ascii_alphabetic() {
+            // SplitMix64 step for uniform per-character bit flips.
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let flipped = if (z & 1) == 1 {
+                b.to_ascii_uppercase()
+            } else {
+                b.to_ascii_lowercase()
+            };
+            out.push(flipped as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
 }
 
 /// Encodes a DNS query directly into a stack `[u8; 512]` buffer, returning bytes written.
@@ -216,6 +272,31 @@ pub struct QuerySpec<'a> {
 /// Returns [`QdigError::Usage`] on invalid domain labels or [`QdigError::Protocol`] if
 /// the encoded query exceeds 512 bytes.
 pub fn encode_query(buf: &mut [u8; 512], spec: &QuerySpec<'_>) -> Result<usize, QdigError> {
+    encode_query_into(buf, spec)
+}
+
+/// Encodes a DNS query into a heap `Vec<u8>`, optionally appending a RFC 8945 TSIG signature.
+/// Returns `(wire_bytes, optional_request_mac)`.
+///
+/// # Errors
+/// Returns [`QdigError::Usage`] on invalid domain labels or [`QdigError::Protocol`] on overflow.
+pub fn encode_query_vec(
+    spec: &QuerySpec<'_>,
+    tsig: Option<&TsigKey>,
+    now_unix: u64,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), QdigError> {
+    let mut stack = [0u8; 512];
+    let n = encode_query_into(&mut stack, spec)?;
+    let mut msg = stack[..n].to_vec();
+    if let Some(key) = tsig {
+        let mac = sign_tsig(&mut msg, key, now_unix, 0, &[])?;
+        Ok((msg, Some(mac)))
+    } else {
+        Ok((msg, None))
+    }
+}
+
+fn encode_query_into(buf: &mut [u8], spec: &QuerySpec<'_>) -> Result<usize, QdigError> {
     // 1. Header (12 bytes).
     let mut flags: u16 = 0;
     if spec.rd {
@@ -247,7 +328,7 @@ pub fn encode_query(buf: &mut [u8; 512], spec: &QuerySpec<'_>) -> Result<usize, 
 
     // 3. Optional EDNS0 OPT pseudo-RR.
     if spec.edns {
-        let mut opts = [0u8; 64];
+        let mut opts = [0u8; 128];
         let mut olen = 0usize;
         if spec.nsid {
             opts[olen..olen + 2].copy_from_slice(&OPT_NSID.to_be_bytes());
@@ -281,6 +362,20 @@ pub fn encode_query(buf: &mut [u8; 512], spec: &QuerySpec<'_>) -> Result<usize, 
             opts[olen + 8..olen + 8 + addr_bytes.len()].copy_from_slice(&addr_bytes);
             olen += 4 + opt_len;
         }
+        if let Some(cookie) = spec.cookie {
+            if cookie.len() != 8 && !(16..=40).contains(&cookie.len()) {
+                return Err(QdigError::Usage(
+                    "DNS cookie must be 8 bytes (client) or 16..=40 bytes (client+server)".into(),
+                ));
+            }
+            if olen + 4 + cookie.len() > opts.len() {
+                return Err(QdigError::Protocol("EDNS options buffer overflow".into()));
+            }
+            opts[olen..olen + 2].copy_from_slice(&OPT_COOKIE.to_be_bytes());
+            opts[olen + 2..olen + 4].copy_from_slice(&(cookie.len() as u16).to_be_bytes());
+            opts[olen + 4..olen + 4 + cookie.len()].copy_from_slice(cookie);
+            olen += 4 + cookie.len();
+        }
 
         if pos + 11 + olen > buf.len() {
             return Err(QdigError::Protocol("query exceeds 512-byte buffer".into()));
@@ -301,6 +396,178 @@ pub fn encode_query(buf: &mut [u8; 512], spec: &QuerySpec<'_>) -> Result<usize, 
     Ok(pos)
 }
 
+/// Appends an RFC 8945 TSIG RR to a DNS message buffer and increments `ARCOUNT`.
+/// Returns the computed MAC bytes.
+///
+/// # Errors
+/// Returns [`QdigError::Usage`] if key or algorithm name is invalid.
+pub fn sign_tsig(
+    msg: &mut Vec<u8>,
+    key: &TsigKey,
+    time_signed: u64,
+    error: u16,
+    other_data: &[u8],
+) -> Result<Vec<u8>, QdigError> {
+    if msg.len() < 12 {
+        return Err(QdigError::Protocol(
+            "DNS message shorter than 12 bytes".into(),
+        ));
+    }
+    let orig_id = u16::from_be_bytes([msg[0], msg[1]]);
+    let arcount = u16::from_be_bytes([msg[10], msg[11]]);
+
+    let mut key_wire = Vec::new();
+    encode_name_vec(&mut key_wire, &key.name.to_ascii_lowercase())?;
+    let mut alg_wire = Vec::new();
+    encode_name_vec(&mut alg_wire, key.alg.canonical_name())?;
+
+    // TSIG variables per RFC 8945 §4.3.
+    let mut vars = Vec::with_capacity(key_wire.len() + alg_wire.len() + 20 + other_data.len());
+    vars.extend_from_slice(&key_wire);
+    vars.extend_from_slice(&CLASS_ANY.to_be_bytes());
+    vars.extend_from_slice(&0u32.to_be_bytes()); // TTL = 0
+    vars.extend_from_slice(&alg_wire);
+    let ts_bytes = time_signed.to_be_bytes();
+    vars.extend_from_slice(&ts_bytes[2..8]); // 48-bit Unix seconds
+    vars.extend_from_slice(&key.fudge.to_be_bytes());
+    vars.extend_from_slice(&error.to_be_bytes());
+    vars.extend_from_slice(&(other_data.len() as u16).to_be_bytes());
+    vars.extend_from_slice(other_data);
+
+    let mac = key.alg.hmac_parts(&key.secret, &[msg.as_slice(), &vars]);
+
+    let mut rdata = Vec::with_capacity(alg_wire.len() + 16 + mac.len() + other_data.len());
+    rdata.extend_from_slice(&alg_wire);
+    rdata.extend_from_slice(&ts_bytes[2..8]);
+    rdata.extend_from_slice(&key.fudge.to_be_bytes());
+    rdata.extend_from_slice(&(mac.len() as u16).to_be_bytes());
+    rdata.extend_from_slice(&mac);
+    rdata.extend_from_slice(&orig_id.to_be_bytes());
+    rdata.extend_from_slice(&error.to_be_bytes());
+    rdata.extend_from_slice(&(other_data.len() as u16).to_be_bytes());
+    rdata.extend_from_slice(other_data);
+
+    msg.extend_from_slice(&key_wire);
+    msg.extend_from_slice(&TYPE_TSIG.to_be_bytes());
+    msg.extend_from_slice(&CLASS_ANY.to_be_bytes());
+    msg.extend_from_slice(&0u32.to_be_bytes());
+    msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&rdata);
+
+    msg[10..12].copy_from_slice(&arcount.saturating_add(1).to_be_bytes());
+    Ok(mac)
+}
+
+/// Verifies an RFC 8945 TSIG-signed DNS response against `key` and prior `prev_mac`.
+/// Returns `Ok(response_mac)` on success (so callers can chain AXFR/IXFR messages).
+///
+/// # Errors
+/// Returns [`QdigError::Protocol`] describing why verification failed.
+pub fn verify_tsig(
+    pkt: &PacketView<'_>,
+    key: &TsigKey,
+    prev_mac: &[u8],
+    now_unix: u64,
+    timers_only: bool,
+) -> Result<Vec<u8>, QdigError> {
+    let Some(tsig) = &pkt.tsig else {
+        return Err(QdigError::Protocol(
+            "missing TSIG record in response".into(),
+        ));
+    };
+    if !tsig.name.eq_ignore_ascii_case(&key.name) {
+        return Err(QdigError::Protocol(format!(
+            "TSIG key name mismatch (got '{}', expected '{}')",
+            tsig.name, key.name
+        )));
+    }
+    let Some(alg) = TsigAlg::parse(&tsig.algorithm) else {
+        return Err(QdigError::Protocol(format!(
+            "unsupported TSIG response algorithm '{}'",
+            tsig.algorithm
+        )));
+    };
+    if alg != key.alg {
+        return Err(QdigError::Protocol(format!(
+            "TSIG algorithm mismatch (got '{}', expected '{}')",
+            tsig.algorithm,
+            key.alg.canonical_name()
+        )));
+    }
+    if tsig.rr_offset > pkt.raw.len() || tsig.rr_offset < 12 {
+        return Err(QdigError::Protocol("invalid TSIG record offset".into()));
+    }
+
+    // Reconstruct unsigned DNS message before the TSIG RR with ARCOUNT decremented and Original ID restored.
+    let mut unsigned = pkt.raw[..tsig.rr_offset].to_vec();
+    let arcount = u16::from_be_bytes([unsigned[10], unsigned[11]]);
+    if arcount == 0 {
+        return Err(QdigError::Protocol("TSIG response has ARCOUNT=0".into()));
+    }
+    unsigned[0..2].copy_from_slice(&tsig.original_id.to_be_bytes());
+    unsigned[10..12].copy_from_slice(&(arcount - 1).to_be_bytes());
+
+    let prev_mac_len = (prev_mac.len() as u16).to_be_bytes();
+    let ts_bytes = tsig.time_signed.to_be_bytes();
+
+    // RFC 8945 §4.3: omit request MAC prefix when verifying a standalone query (prev_mac empty).
+    let mac_prefix: &[u8] = if prev_mac.is_empty() {
+        &[]
+    } else {
+        &prev_mac_len
+    };
+
+    let computed = if timers_only {
+        // Subsequent AXFR/IXFR messages (RFC 8945 §5.3.1): prev_mac + message + time_signed + fudge.
+        let mut tbuf = [0u8; 8];
+        tbuf[0..6].copy_from_slice(&ts_bytes[2..8]);
+        tbuf[6..8].copy_from_slice(&tsig.fudge.to_be_bytes());
+        alg.hmac_parts(
+            &key.secret,
+            &[mac_prefix, prev_mac, unsigned.as_slice(), &tbuf],
+        )
+    } else {
+        let mut key_wire = Vec::new();
+        encode_name_vec(&mut key_wire, &key.name.to_ascii_lowercase())?;
+        let mut alg_wire = Vec::new();
+        encode_name_vec(&mut alg_wire, alg.canonical_name())?;
+        let mut vars =
+            Vec::with_capacity(key_wire.len() + alg_wire.len() + 20 + tsig.other_data.len());
+        vars.extend_from_slice(&key_wire);
+        vars.extend_from_slice(&CLASS_ANY.to_be_bytes());
+        vars.extend_from_slice(&0u32.to_be_bytes());
+        vars.extend_from_slice(&alg_wire);
+        vars.extend_from_slice(&ts_bytes[2..8]);
+        vars.extend_from_slice(&tsig.fudge.to_be_bytes());
+        vars.extend_from_slice(&tsig.error.to_be_bytes());
+        vars.extend_from_slice(&(tsig.other_data.len() as u16).to_be_bytes());
+        vars.extend_from_slice(&tsig.other_data);
+        alg.hmac_parts(
+            &key.secret,
+            &[mac_prefix, prev_mac, unsigned.as_slice(), &vars],
+        )
+    };
+
+    if !ct_eq(&computed, &tsig.mac) {
+        return Err(QdigError::Protocol("TSIG MAC verification failed".into()));
+    }
+    let skew = now_unix.abs_diff(tsig.time_signed);
+    if skew > u64::from(tsig.fudge) {
+        return Err(QdigError::Protocol(format!(
+            "TSIG BADTIME: clock skew {skew}s exceeds fudge {}s",
+            tsig.fudge
+        )));
+    }
+    Ok(tsig.mac.clone())
+}
+
+fn encode_name_vec(out: &mut Vec<u8>, name: &str) -> Result<(), QdigError> {
+    let mut buf = [0u8; 256];
+    let n = encode_name(&mut buf, 0, name)?;
+    out.extend_from_slice(&buf[..n]);
+    Ok(())
+}
+
 fn mask_tail(bytes: &mut [u8], prefix: u8) {
     let rem = prefix % 8;
     if rem != 0 {
@@ -311,7 +578,8 @@ fn mask_tail(bytes: &mut [u8], prefix: u8) {
 }
 
 fn encode_name(buf: &mut [u8], mut pos: usize, name: &str) -> Result<usize, QdigError> {
-    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    let ascii = domain_to_ascii(name)?;
+    let trimmed = ascii.strip_suffix('.').unwrap_or(&ascii);
     if trimmed.is_empty() {
         if pos >= buf.len() {
             return Err(QdigError::Protocol("query buffer full".into()));
@@ -394,7 +662,22 @@ pub struct EdnsInfo {
     pub ext_rcode: u8,
     pub do_bit: bool,
     pub nsid: Option<Vec<u8>>,
+    pub cookie: Option<Vec<u8>>,
     pub ede: Vec<(u16, String)>,
+}
+
+/// Parsed RFC 8945 TSIG record fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsigInfo {
+    pub name: String,
+    pub algorithm: String,
+    pub time_signed: u64,
+    pub fudge: u16,
+    pub mac: Vec<u8>,
+    pub original_id: u16,
+    pub error: u16,
+    pub other_data: Vec<u8>,
+    pub rr_offset: usize,
 }
 
 /// Zero-copy view over a parsed DNS response packet.
@@ -407,6 +690,7 @@ pub struct PacketView<'a> {
     pub authority: Vec<RrView<'a>>,
     pub additional: Vec<RrView<'a>>,
     pub edns: Option<EdnsInfo>,
+    pub tsig: Option<TsigInfo>,
 }
 
 impl<'a> PacketView<'a> {
@@ -473,7 +757,9 @@ impl<'a> PacketView<'a> {
 
         let mut additional = Vec::with_capacity(usize::from(header.arcount).min(raw.len() / 11));
         let mut edns = None;
-        for _ in 0..header.arcount {
+        let mut tsig = None;
+        for i in 0..header.arcount {
+            let rr_start = pos;
             let (rr, next) = parse_rr(raw, pos)?;
             pos = next;
             if rr.rtype == TYPE_OPT {
@@ -483,6 +769,14 @@ impl<'a> PacketView<'a> {
                 let info = parse_opt(&rr);
                 header.rcode |= u16::from(info.ext_rcode) << 4;
                 edns = Some(info);
+            } else if rr.rtype == TYPE_TSIG {
+                // RFC 8945 §5.2: TSIG must be the final RR in the Additional section.
+                if i + 1 != header.arcount {
+                    return Err(QdigError::Protocol(
+                        "TSIG record is not last in Additional section".into(),
+                    ));
+                }
+                tsig = Some(parse_tsig(raw, &rr, rr_start)?);
             } else {
                 additional.push(rr);
             }
@@ -496,6 +790,7 @@ impl<'a> PacketView<'a> {
             authority,
             additional,
             edns,
+            tsig,
         })
     }
 
@@ -514,6 +809,17 @@ impl<'a> PacketView<'a> {
         let norm_a = q.name.trim_end_matches('.');
         let norm_b = qname.trim_end_matches('.');
         q.qtype == qtype && q.qclass == qclass && norm_a.eq_ignore_ascii_case(norm_b)
+    }
+
+    /// Checks whether the first question matches `qname` with exact ASCII casing (DNS 0x20).
+    #[must_use]
+    pub fn matches_question_exact(&self, qname: &str, qtype: u16, qclass: u16) -> bool {
+        let Some(q) = self.questions.first() else {
+            return false;
+        };
+        let norm_a = q.name.trim_end_matches('.');
+        let norm_b = qname.trim_end_matches('.');
+        q.qtype == qtype && q.qclass == qclass && norm_a == norm_b
     }
 }
 
@@ -548,6 +854,7 @@ fn parse_opt(rr: &RrView<'_>) -> EdnsInfo {
     let version = ((rr.ttl >> 16) & 0xff) as u8;
     let do_bit = (rr.ttl & 0x8000) != 0;
     let mut nsid = None;
+    let mut cookie = None;
     let mut ede = Vec::new();
 
     let mut pos = 0usize;
@@ -561,6 +868,7 @@ fn parse_opt(rr: &RrView<'_>) -> EdnsInfo {
         let val = &rr.rdata[pos..pos + len];
         match code {
             OPT_NSID => nsid = Some(val.to_vec()),
+            OPT_COOKIE => cookie = Some(val.to_vec()),
             OPT_EDE if val.len() >= 2 => {
                 let info_code = u16::from_be_bytes([val[0], val[1]]);
                 let text: String = String::from_utf8_lossy(&val[2..])
@@ -580,8 +888,57 @@ fn parse_opt(rr: &RrView<'_>) -> EdnsInfo {
         ext_rcode,
         do_bit,
         nsid,
+        cookie,
         ede,
     }
+}
+
+fn parse_tsig(raw: &[u8], rr: &RrView<'_>, rr_offset: usize) -> Result<TsigInfo, QdigError> {
+    let end = rr
+        .rdata_offset
+        .checked_add(rr.rdata.len())
+        .ok_or_else(|| QdigError::Protocol("TSIG offset overflow".into()))?;
+    let (algorithm, mut cur) = decode_name_bounded(raw, rr.rdata_offset, end)?;
+    if cur + 10 > end {
+        return Err(QdigError::Protocol("truncated TSIG fixed header".into()));
+    }
+    let time_signed = u64::from_be_bytes([
+        0,
+        0,
+        raw[cur],
+        raw[cur + 1],
+        raw[cur + 2],
+        raw[cur + 3],
+        raw[cur + 4],
+        raw[cur + 5],
+    ]);
+    let fudge = read_u16(raw, cur + 6)?;
+    let mac_len = usize::from(read_u16(raw, cur + 8)?);
+    cur += 10;
+    if cur + mac_len + 6 > end {
+        return Err(QdigError::Protocol("truncated TSIG MAC/footer".into()));
+    }
+    let mac = raw[cur..cur + mac_len].to_vec();
+    cur += mac_len;
+    let original_id = read_u16(raw, cur)?;
+    let error = read_u16(raw, cur + 2)?;
+    let other_len = usize::from(read_u16(raw, cur + 4)?);
+    cur += 6;
+    if cur + other_len > end {
+        return Err(QdigError::Protocol("truncated TSIG other_data".into()));
+    }
+    let other_data = raw[cur..cur + other_len].to_vec();
+    Ok(TsigInfo {
+        name: rr.name.clone(),
+        algorithm,
+        time_signed,
+        fudge,
+        mac,
+        original_id,
+        error,
+        other_data,
+        rr_offset,
+    })
 }
 
 /// Decodes an RFC 1035 domain name with compression pointers, enforcing loop & bounds safety.
@@ -760,7 +1117,7 @@ fn format_rdata_at(packet: &[u8], rtype: u16, rdata: &[u8], rdata_off: Option<us
                 format_generic(rdata)
             }
         }
-        TYPE_TLSA if rdata.len() >= 4 => {
+        TYPE_TLSA | TYPE_SMIMEA if rdata.len() >= 4 => {
             format!(
                 "{} {} {} {}",
                 rdata[0],
@@ -768,6 +1125,24 @@ fn format_rdata_at(packet: &[u8], rtype: u16, rdata: &[u8], rdata_off: Option<us
                 rdata[2],
                 hex_upper(&rdata[3..])
             )
+        }
+        TYPE_RP => format_rp(packet, rdata, rdata_off).unwrap_or_else(|| format_generic(rdata)),
+        TYPE_LOC => format_loc(rdata).unwrap_or_else(|| format_generic(rdata)),
+        TYPE_CSYNC => format_csync(rdata).unwrap_or_else(|| format_generic(rdata)),
+        TYPE_ZONEMD if rdata.len() >= 7 => {
+            let serial = u32::from_be_bytes([rdata[0], rdata[1], rdata[2], rdata[3]]);
+            format!(
+                "{serial} {} {} {}",
+                rdata[4],
+                rdata[5],
+                hex_upper(&rdata[6..])
+            )
+        }
+        TYPE_URI if rdata.len() >= 5 => {
+            let prio = u16::from_be_bytes([rdata[0], rdata[1]]);
+            let weight = u16::from_be_bytes([rdata[2], rdata[3]]);
+            let target = escape_txt_bytes(&rdata[4..]);
+            format!("{prio} {weight} \"{target}\"")
         }
         TYPE_CAA if rdata.len() >= 2 => {
             let flags = rdata[0];
@@ -1139,6 +1514,76 @@ fn format_svcb(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>) -> Option<
     Some(out)
 }
 
+fn format_rp(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>) -> Option<String> {
+    let off0 = rdata_off?;
+    let end = off0.checked_add(rdata.len())?;
+    if end > packet.len() {
+        return None;
+    }
+    let (mbox, next) = decode_name_bounded(packet, off0, end).ok()?;
+    let (txt, _) = decode_name_bounded(packet, next, end).ok()?;
+    Some(format!("{mbox} {txt}"))
+}
+
+fn format_loc_precision(byte: u8) -> Option<String> {
+    let mant = u64::from(byte >> 4);
+    let exp = u32::from(byte & 0x0f);
+    if mant > 9 || exp > 9 {
+        return None;
+    }
+    let cm = mant.checked_mul(10u64.pow(exp))?;
+    let meters = (cm as f64) / 100.0;
+    Some(format!("{meters:.2}m"))
+}
+
+fn format_loc_coord(raw: u32, pos_hemi: char, neg_hemi: char) -> String {
+    const EQUATOR: u32 = 1u32 << 31;
+    let (hemi, diff) = if raw >= EQUATOR {
+        (pos_hemi, u64::from(raw - EQUATOR))
+    } else {
+        (neg_hemi, u64::from(EQUATOR - raw))
+    };
+    let deg = diff / 3_600_000;
+    let rem1 = diff % 3_600_000;
+    let min = rem1 / 60_000;
+    let rem2 = rem1 % 60_000;
+    let sec = rem2 / 1000;
+    let ms = rem2 % 1000;
+    format!("{deg} {min} {sec}.{ms:03} {hemi}")
+}
+
+fn format_loc(rdata: &[u8]) -> Option<String> {
+    if rdata.len() != 16 || rdata[0] != 0 {
+        return None;
+    }
+    let size = format_loc_precision(rdata[1])?;
+    let hp = format_loc_precision(rdata[2])?;
+    let vp = format_loc_precision(rdata[3])?;
+    let lat = read_u32(rdata, 4).ok()?;
+    let lon = read_u32(rdata, 8).ok()?;
+    let alt_raw = read_u32(rdata, 12).ok()?;
+    let alt_m = (i64::from(alt_raw) - 10_000_000) as f64 / 100.0;
+    Some(format!(
+        "{} {} {alt_m:.2}m {size} {hp} {vp}",
+        format_loc_coord(lat, 'N', 'S'),
+        format_loc_coord(lon, 'E', 'W')
+    ))
+}
+
+fn format_csync(rdata: &[u8]) -> Option<String> {
+    if rdata.len() < 6 {
+        return None;
+    }
+    let serial = read_u32(rdata, 0).ok()?;
+    let flags = read_u16(rdata, 4).ok()?;
+    let types = decode_type_bitmap(&rdata[6..])?;
+    if types.is_empty() {
+        Some(format!("{serial} {flags}"))
+    } else {
+        Some(format!("{serial} {flags} {}", types.join(" ")))
+    }
+}
+
 fn format_generic(rdata: &[u8]) -> String {
     if rdata.is_empty() {
         "\\# 0".to_string()
@@ -1169,10 +1614,13 @@ fn read_u32(b: &[u8], off: usize) -> Result<u32, QdigError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_name, encode_query, format_rdata, reverse_ip_name, ClientSubnet, PacketView,
-        QuerySpec, CLASS_IN, TYPE_A, TYPE_CAA, TYPE_DNSKEY, TYPE_HTTPS, TYPE_MX, TYPE_NSEC,
-        TYPE_NSEC3, TYPE_RRSIG, TYPE_SOA, TYPE_SRV, TYPE_SSHFP, TYPE_TLSA, TYPE_TXT,
+        decode_name, encode_query, encode_query_vec, format_rdata, randomize_qname_case,
+        reverse_ip_name, verify_tsig, ClientSubnet, PacketView, QuerySpec, CLASS_IN, TYPE_A,
+        TYPE_CAA, TYPE_CSYNC, TYPE_DNSKEY, TYPE_HTTPS, TYPE_LOC, TYPE_MX, TYPE_NSEC, TYPE_NSEC3,
+        TYPE_RP, TYPE_RRSIG, TYPE_SMIMEA, TYPE_SOA, TYPE_SRV, TYPE_SSHFP, TYPE_TLSA, TYPE_TXT,
+        TYPE_URI, TYPE_ZONEMD,
     };
+    use crate::crypto::TsigKey;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -1192,6 +1640,7 @@ mod tests {
                 udp_bufsize: 1232,
                 do_bit: true,
                 nsid: true,
+                cookie: Some(&[1, 2, 3, 4, 5, 6, 7, 8]),
                 subnet: Some(ClientSubnet {
                     ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 129)),
                     prefix: 24,
@@ -1207,6 +1656,88 @@ mod tests {
         assert!(edns.do_bit);
         assert_eq!(edns.udp_size, 1232);
         assert_eq!(edns.nsid.as_deref(), Some(&[][..]));
+        assert_eq!(edns.cookie.as_deref(), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
+    }
+
+    #[test]
+    fn formats_six_added_rr_types_and_roundtrips_tsig_and_0x20() {
+        let smimea = [3, 1, 1, 0xde, 0xad];
+        assert_eq!(format_rdata(&smimea, TYPE_SMIMEA, &smimea), "3 1 1 DEAD");
+
+        let mut rp = Vec::new();
+        rp.extend_from_slice(&[
+            4, b'r', b'o', b'o', b't', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0,
+        ]);
+        rp.extend_from_slice(&[3, b't', b'x', b't', 0]);
+        assert_eq!(format_rdata(&rp, TYPE_RP, &rp), "root.example. txt.");
+
+        // RFC 1876 example: 42 21 54.000 N 71 06 18.000 W -24.00m 30.00m 100.00m 10.00m
+        let lat: u32 = (1u32 << 31) + (42 * 3_600_000 + 21 * 60_000 + 54_000);
+        let lon: u32 = (1u32 << 31) - (71 * 3_600_000 + 6 * 60_000 + 18_000);
+        let alt: u32 = 10_000_000 - 2400;
+        let mut loc = vec![0u8, 0x33, 0x14, 0x13];
+        loc.extend_from_slice(&lat.to_be_bytes());
+        loc.extend_from_slice(&lon.to_be_bytes());
+        loc.extend_from_slice(&alt.to_be_bytes());
+        assert_eq!(
+            format_rdata(&loc, TYPE_LOC, &loc),
+            "42 21 54.000 N 71 6 18.000 W -24.00m 30.00m 100.00m 10.00m"
+        );
+
+        let mut uri = vec![0, 10, 0, 1];
+        uri.extend_from_slice(b"https://example.test/path");
+        assert_eq!(
+            format_rdata(&uri, TYPE_URI, &uri),
+            "10 1 \"https://example.test/path\""
+        );
+
+        let mut zonemd = Vec::new();
+        zonemd.extend_from_slice(&2026010101u32.to_be_bytes());
+        zonemd.extend_from_slice(&[1, 1, 0xca, 0xfe]);
+        assert_eq!(
+            format_rdata(&zonemd, TYPE_ZONEMD, &zonemd),
+            "2026010101 1 1 CAFE"
+        );
+
+        let mut csync = Vec::new();
+        csync.extend_from_slice(&42u32.to_be_bytes());
+        csync.extend_from_slice(&3u16.to_be_bytes());
+        csync.extend_from_slice(&[0, 1, 0x40]); // A
+        assert_eq!(format_rdata(&csync, TYPE_CSYNC, &csync), "42 3 A");
+
+        // TSIG sign + verify roundtrip.
+        let key = TsigKey::parse("hmac-sha256:testkey.:Zm9vYmFyYmF6").unwrap();
+        let now = 1_700_000_000u64;
+        let (qbytes, qmac) = encode_query_vec(
+            &QuerySpec {
+                id: 0x55aa,
+                qname: "example.test.",
+                qtype: TYPE_A,
+                qclass: CLASS_IN,
+                rd: true,
+                ad: true,
+                cd: false,
+                edns: false,
+                udp_bufsize: 1232,
+                do_bit: false,
+                nsid: false,
+                subnet: None,
+                cookie: None,
+            },
+            Some(&key),
+            now,
+        )
+        .unwrap();
+        let pkt = PacketView::parse(&qbytes).unwrap();
+        assert!(pkt.tsig.is_some());
+        let verified_mac = verify_tsig(&pkt, &key, &[], now, false).unwrap();
+        assert_eq!(verified_mac, qmac.unwrap());
+        assert!(verify_tsig(&pkt, &key, &[], now + 400, false).is_err());
+
+        // 0x20 randomization preserves ASCII identity.
+        let mixed = randomize_qname_case("example.test.", 0x1234_5678);
+        assert!(mixed.eq_ignore_ascii_case("example.test."));
+        assert_ne!(mixed, "example.test.");
     }
 
     #[test]

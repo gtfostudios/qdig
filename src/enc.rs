@@ -3,6 +3,8 @@
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::error::QdigError;
+
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B32HEX_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -166,6 +168,99 @@ pub fn format_ttl_units(mut ttl: u32) -> String {
     out
 }
 
+/// Decodes standard RFC 4648 Base64 (ignoring ASCII whitespace).
+///
+/// # Errors
+/// Returns [`QdigError::Usage`] on invalid Base64 characters or length.
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, QdigError> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !clean.len().is_multiple_of(4) {
+        return Err(QdigError::Usage(
+            "base64 length must be a multiple of 4".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (ci, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (ci + 1) * 4 == clean.len();
+        let pad_count = usize::from(chunk[2] == b'=') + usize::from(chunk[3] == b'=');
+        if pad_count > 0 && !is_last {
+            return Err(QdigError::Usage("unexpected '=' padding in base64".into()));
+        }
+        if chunk[2] == b'=' && chunk[3] != b'=' {
+            return Err(QdigError::Usage("invalid '=' padding in base64".into()));
+        }
+        let v0 = b64_val(chunk[0])?;
+        let v1 = b64_val(chunk[1])?;
+        let v2 = if chunk[2] == b'=' {
+            0
+        } else {
+            b64_val(chunk[2])?
+        };
+        let v3 = if chunk[3] == b'=' {
+            0
+        } else {
+            b64_val(chunk[3])?
+        };
+        let triple =
+            (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if chunk[2] != b'=' {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn b64_val(b: u8) -> Result<u8, QdigError> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(QdigError::Usage(format!(
+            "invalid base64 character '{}'",
+            b as char
+        ))),
+    }
+}
+
+/// Decodes a hexadecimal string (case-insensitive) into raw bytes.
+///
+/// # Errors
+/// Returns [`QdigError::Usage`] on odd length or non-hex digits.
+pub fn hex_decode(input: &str) -> Result<Vec<u8>, QdigError> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(QdigError::Usage("hex string must have even length".into()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, QdigError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(QdigError::Usage(format!(
+            "invalid hex character '{}'",
+            b as char
+        ))),
+    }
+}
+
 /// Escapes a string for JSON emission.
 #[must_use]
 pub fn json_escape(s: &str) -> String {
@@ -189,12 +284,21 @@ pub fn json_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        base32hex_encode, base64_encode, format_dnssec_timestamp, format_ttl_units, hex_upper,
+        base32hex_encode, base64_decode, base64_encode, format_dnssec_timestamp, format_ttl_units,
+        hex_decode, hex_upper,
     };
 
     #[test]
     fn encoders_match_rfc4648_vectors() {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_decode("Zm9vYmFy").unwrap(), b"foobar");
+        assert_eq!(base64_decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("ab=d").is_err());
+        assert_eq!(hex_decode("deAD0f").unwrap(), vec![0xde, 0xad, 0x0f]);
+        assert!(hex_decode("abc").is_err());
         assert_eq!(base32hex_encode(b""), "");
         assert_eq!(base32hex_encode(b"f"), "CO");
         assert_eq!(base32hex_encode(b"fo"), "CPNG");

@@ -60,17 +60,12 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
                 edns.version, edns.udp_size
             );
             if let Some(nsid) = &edns.nsid {
-                let text: String = nsid
-                    .iter()
-                    .map(|&b| {
-                        if (0x20..=0x7e).contains(&b) {
-                            b as char
-                        } else {
-                            '.'
-                        }
-                    })
-                    .collect();
+                let text = ascii_preview(nsid);
                 let _ = writeln!(out, "; NSID: {} (\"{text}\")", hex_lower(nsid));
+            }
+            if let Some(cookie) = &edns.cookie {
+                let status = cookie_status(cookie, res.sent_cookie);
+                let _ = writeln!(out, "; COOKIE: {} ({status})", hex_lower(cookie));
             }
             for (code, text) in &edns.ede {
                 if text.is_empty() {
@@ -132,6 +127,29 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
         }
     }
 
+    if d.comments {
+        if let Some(tsig) = &pkt.tsig {
+            let _ = writeln!(out, ";; TSIG PSEUDOSECTION:");
+            let status = match res.tsig_verified {
+                Some(true) => "verified",
+                Some(false) => res.tsig_error.as_deref().unwrap_or("failed"),
+                None => rcode_name(tsig.error),
+            };
+            let _ = writeln!(
+                out,
+                "{:<23}\t0\tANY\tTSIG\t{} {} {} {} {} {} ({status})",
+                tsig.name,
+                tsig.algorithm,
+                tsig.time_signed,
+                tsig.fudge,
+                tsig.mac.len(),
+                tsig.original_id,
+                rcode_name(tsig.error),
+            );
+            out.push('\n');
+        }
+    }
+
     if d.stats {
         let _ = writeln!(out, ";; Query time: {} msec", res.elapsed.as_millis());
         let _ = writeln!(
@@ -147,6 +165,35 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
     }
 
     out
+}
+
+fn ascii_preview(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if (0x20..=0x7e).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+fn cookie_status(cookie: &[u8], sent: Option<[u8; 8]>) -> &'static str {
+    if cookie.len() < 8 {
+        return "bad";
+    }
+    if let Some(client) = sent {
+        if cookie[..8] != client {
+            return "bad";
+        }
+    }
+    if cookie.len() >= 16 {
+        "good"
+    } else {
+        "echoed"
+    }
 }
 
 fn render_short(cfg: &Config, pkt: &PacketView<'_>) -> String {
@@ -230,9 +277,68 @@ fn render_json(res: &ExchangeResult, pkt: &PacketView<'_>) -> String {
     if let Some(edns) = &pkt.edns {
         let _ = write!(
             out,
-            ",\"edns\":{{\"version\":{},\"udp_size\":{},\"do\":{}}}",
+            ",\"edns\":{{\"version\":{},\"udp_size\":{},\"do\":{}",
             edns.version, edns.udp_size, edns.do_bit
         );
+        if let Some(nsid) = &edns.nsid {
+            let _ = write!(
+                out,
+                ",\"nsid\":{{\"hex\":\"{}\",\"text\":\"{}\"}}",
+                hex_lower(nsid),
+                json_escape(&ascii_preview(nsid))
+            );
+        }
+        if !edns.ede.is_empty() {
+            out.push_str(",\"ede\":[");
+            for (i, (code, text)) in edns.ede.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"code\":{code},\"text\":\"{}\"}}",
+                    json_escape(text)
+                );
+            }
+            out.push(']');
+        }
+        if let Some(cookie) = &edns.cookie {
+            let status = cookie_status(cookie, res.sent_cookie);
+            let client = if cookie.len() >= 8 {
+                hex_lower(&cookie[..8])
+            } else {
+                hex_lower(cookie)
+            };
+            let _ = write!(
+                out,
+                ",\"cookie\":{{\"client\":\"{client}\",\"status\":\"{status}\"",
+            );
+            if cookie.len() > 8 {
+                let _ = write!(out, ",\"server\":\"{}\"", hex_lower(&cookie[8..]));
+            }
+            out.push('}');
+        }
+        out.push('}');
+    }
+    if let Some(tsig) = &pkt.tsig {
+        let verified_s = match res.tsig_verified {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let _ = write!(
+            out,
+            ",\"tsig\":{{\"name\":\"{}\",\"algorithm\":\"{}\",\"time_signed\":{},\"fudge\":{},\"error\":\"{}\",\"verified\":{verified_s}",
+            json_escape(&tsig.name),
+            json_escape(&tsig.algorithm),
+            tsig.time_signed,
+            tsig.fudge,
+            rcode_name(tsig.error),
+        );
+        if let Some(err) = &res.tsig_error {
+            let _ = write!(out, ",\"detail\":\"{}\"", json_escape(err));
+        }
+        out.push('}');
     }
     out.push_str("}\n");
     out
