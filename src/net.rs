@@ -750,6 +750,7 @@ fn query_targets(
                     exact_case,
                     cfg.timeout,
                     cfg.keepopen,
+                    cfg.https_get,
                     &mut pool.tls,
                 ) {
                     Ok(bytes) => {

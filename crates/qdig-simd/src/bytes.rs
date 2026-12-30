@@ -1,6 +1,7 @@
 //! Runtime-dispatched SIMD subslice search, Hex, and Base64 encoders
 //! (`AVX2`, `SSSE3`, `SSE2`, `aarch64` `NEON`, and zero-unsafe scalar/SWAR fallbacks).
 
+#[cfg(target_arch = "x86_64")]
 use crate::caps::cpu_caps;
 
 /// Portable 64-bit SWAR single-byte scanner (`0` unsafe).

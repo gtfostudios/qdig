@@ -6,7 +6,8 @@ use crate::cli::{Config, VERSION};
 use crate::enc::{format_ttl_units_into, format_when_now_into, hex_lower_into, json_escape_into};
 use crate::net::ExchangeResult;
 use crate::wire::{
-    class_name_cow, rcode_name, type_name_cow, PacketView, RrView, TYPE_CNAME, TYPE_RRSIG,
+    class_name_cow, rcode_name, type_name_cow, PacketView, RrView, TYPE_ANY, TYPE_AXFR, TYPE_CNAME,
+    TYPE_IXFR, TYPE_RRSIG,
 };
 
 /// Renders a single DNS exchange according to `cfg.display`.
@@ -216,10 +217,12 @@ fn cookie_status(cookie: &[u8], sent: Option<[u8; 8]>) -> &'static str {
 
 fn render_short_into(cfg: &Config, pkt: &PacketView<'_>, out: &mut String) {
     for rr in &pkt.answers {
-        // Print target type answers, CNAME hops, and RRSIG when +dnssec is active (+short convention).
+        // Print target type answers, CNAME hops, all records on ANY/AXFR/IXFR, and RRSIG when +dnssec is active.
         if rr.rtype == cfg.qtype
             || rr.rtype == TYPE_CNAME
-            || cfg.qtype == 255
+            || cfg.qtype == TYPE_ANY
+            || cfg.qtype == TYPE_AXFR
+            || cfg.qtype == TYPE_IXFR
             || (cfg.dnssec && rr.rtype == TYPE_RRSIG)
         {
             pkt.format_rdata_into(rr, out);

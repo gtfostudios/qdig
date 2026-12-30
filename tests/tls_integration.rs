@@ -8,7 +8,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use qdig::tls::{exchange_doh_with_config, exchange_dot_with_config, parse_doh_response};
+use qdig::enc::base64url_encode_nopad;
+use qdig::tls::{
+    exchange_doh_get_with_config, exchange_doh_with_config, exchange_dot_with_config,
+    parse_doh_response,
+};
 use qdig::wire::{encode_query_vec, PacketView, QuerySpec, CLASS_IN, TYPE_A};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
@@ -165,9 +169,10 @@ fn dot_and_doh_loopback_tls_roundtrip() {
     // 2. DoH (RFC 8484 POST) loopback test.
     let doh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let doh_addr = doh_listener.local_addr().unwrap();
+    let doh_srv_cfg = server_cfg.clone();
     let h_doh = thread::spawn(move || {
         let (sock, _) = doh_listener.accept().unwrap();
-        let conn = ServerConnection::new(server_cfg).unwrap();
+        let conn = ServerConnection::new(doh_srv_cfg).unwrap();
         let mut tls = StreamOwned::new(conn, sock);
         let mut buf = Vec::new();
         let mut tmp = [0u8; 2048];
@@ -210,7 +215,7 @@ fn dot_and_doh_loopback_tls_roundtrip() {
         doh_addr,
         "localhost",
         "/dns-query",
-        client_cfg,
+        client_cfg.clone(),
         &q,
         0x3344,
         "dot.example.",
@@ -223,6 +228,55 @@ fn dot_and_doh_loopback_tls_roundtrip() {
     let doh_pkt = PacketView::parse(&doh_resp).unwrap();
     assert_eq!(doh_pkt.format_rdata(&doh_pkt.answers[0]), "203.0.113.84");
     h_doh.join().unwrap();
+
+    // 3. DoH GET (RFC 8484 §4.1 base64url) loopback test.
+    let expected_b64url = base64url_encode_nopad(&q);
+    let expected_q = q.clone();
+    let get_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let get_addr = get_listener.local_addr().unwrap();
+    let h_get = thread::spawn(move || {
+        let (sock, _) = get_listener.accept().unwrap();
+        let conn = ServerConnection::new(server_cfg).unwrap();
+        let mut tls = StreamOwned::new(conn, sock);
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let split = loop {
+            let n = tls.read(&mut tmp).unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..split]).to_string();
+        let want_line = format!("GET /dns-query?dns={expected_b64url} HTTP/1.1\r\n");
+        assert!(head.starts_with(&want_line), "unexpected GET head: {head}");
+        let dns_resp = build_a_reply(&expected_q, [198, 51, 100, 84]);
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            dns_resp.len()
+        );
+        tls.write_all(http_resp.as_bytes()).unwrap();
+        tls.write_all(&dns_resp).unwrap();
+        tls.flush().unwrap();
+    });
+
+    let get_resp = exchange_doh_get_with_config(
+        get_addr,
+        "localhost",
+        "/dns-query",
+        client_cfg,
+        &q,
+        0x3344,
+        "dot.example.",
+        TYPE_A,
+        CLASS_IN,
+        false,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let get_pkt = PacketView::parse(&get_resp).unwrap();
+    assert_eq!(get_pkt.format_rdata(&get_pkt.answers[0]), "198.51.100.84");
+    h_get.join().unwrap();
 
     // Verify ServerName & parser imports exercised.
     let _ = ServerName::try_from("localhost").unwrap();

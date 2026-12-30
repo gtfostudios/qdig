@@ -335,13 +335,20 @@ pub fn exchange_doh_pooled(
     exact_case: bool,
     timeout: Duration,
     keepopen: bool,
+    use_get: bool,
     pool: &mut TlsPool,
 ) -> Result<Vec<u8>, QdigError> {
     let cfg = cached_doh_config()?;
     if !keepopen {
-        return exchange_doh_with_config(
-            addr, host, path, cfg, query, txid, qname, qtype, qclass, exact_case, timeout,
-        );
+        return if use_get {
+            exchange_doh_get_with_config(
+                addr, host, path, cfg, query, txid, qname, qtype, qclass, exact_case, timeout,
+            )
+        } else {
+            exchange_doh_with_config(
+                addr, host, path, cfg, query, txid, qname, qtype, qclass, exact_case, timeout,
+            )
+        };
     }
     let key = (addr, host.to_string());
     let attempts = if pool.doh.contains_key(&key) { 2 } else { 1 };
@@ -354,8 +361,8 @@ pub fn exchange_doh_pooled(
             open_tls_stream(addr, host, Arc::clone(&cfg), deadline, timeout)?
         };
         match doh_roundtrip(
-            &mut tls, host, path, query, txid, qname, qtype, qclass, exact_case, true, deadline,
-            timeout,
+            &mut tls, host, path, query, txid, qname, qtype, qclass, exact_case, true, use_get,
+            deadline, timeout,
         ) {
             Ok((resp, server_kept_alive)) => {
                 if server_kept_alive {
@@ -391,7 +398,34 @@ pub fn exchange_doh_with_config(
     let deadline = Instant::now().checked_add(timeout);
     let mut tls = open_tls_stream(addr, host, tls_cfg, deadline, timeout)?;
     let (resp, _) = doh_roundtrip(
-        &mut tls, host, path, query, txid, qname, qtype, qclass, exact_case, false, deadline,
+        &mut tls, host, path, query, txid, qname, qtype, qclass, exact_case, false, false,
+        deadline, timeout,
+    )?;
+    Ok(resp)
+}
+
+/// Executes a DNS-over-HTTPS (RFC 8484 GET with `base64url`) exchange using a caller-supplied `ClientConfig`.
+///
+/// # Errors
+/// Returns [`QdigError::NoReply`] on I/O failures or [`QdigError::Protocol`] on HTTP/DNS errors.
+#[allow(clippy::too_many_arguments)]
+pub fn exchange_doh_get_with_config(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    tls_cfg: Arc<ClientConfig>,
+    query: &[u8],
+    txid: u16,
+    qname: &str,
+    qtype: u16,
+    qclass: u16,
+    exact_case: bool,
+    timeout: Duration,
+) -> Result<Vec<u8>, QdigError> {
+    let deadline = Instant::now().checked_add(timeout);
+    let mut tls = open_tls_stream(addr, host, tls_cfg, deadline, timeout)?;
+    let (resp, _) = doh_roundtrip(
+        &mut tls, host, path, query, txid, qname, qtype, qclass, exact_case, false, true, deadline,
         timeout,
     )?;
     Ok(resp)
@@ -409,13 +443,18 @@ fn doh_roundtrip(
     qclass: u16,
     exact_case: bool,
     keep_alive: bool,
+    use_get: bool,
     deadline: Option<Instant>,
     timeout: Duration,
 ) -> Result<(Vec<u8>, bool), QdigError> {
     let _ = tls
         .sock
         .set_write_timeout(Some(remaining(deadline, timeout)?));
-    let req = format_doh_request_conn(host, path, query, keep_alive);
+    let req = if use_get {
+        format_doh_get_request_conn(host, path, query, keep_alive)
+    } else {
+        format_doh_request_conn(host, path, query, keep_alive)
+    };
     tls.write_all(&req)
         .map_err(|e| QdigError::NoReply(format!("DoH write failed: {e}")))?;
     tls.flush()
@@ -519,6 +558,33 @@ fn chunked_is_complete(mut data: &[u8]) -> bool {
 #[must_use]
 pub fn format_doh_request(host: &str, path: &str, query: &[u8]) -> Vec<u8> {
     format_doh_request_conn(host, path, query, false)
+}
+
+/// Builds an RFC 8484 §4.1 HTTP/1.1 `GET` request frame with `dns=<base64url>` (`Connection: close`).
+#[must_use]
+pub fn format_doh_get_request(host: &str, path: &str, query: &[u8]) -> Vec<u8> {
+    format_doh_get_request_conn(host, path, query, false)
+}
+
+fn format_doh_get_request_conn(host: &str, path: &str, query: &[u8], keep_alive: bool) -> Vec<u8> {
+    let b64url = crate::enc::base64url_encode_nopad(query);
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let mut out = Vec::with_capacity(140 + host.len() + path.len() + b64url.len());
+    out.extend_from_slice(b"GET ");
+    if !path.starts_with('/') {
+        out.push(b'/');
+    }
+    out.extend_from_slice(path.as_bytes());
+    out.push(sep as u8);
+    out.extend_from_slice(b"dns=");
+    out.extend_from_slice(b64url.as_bytes());
+    out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(b"\r\nAccept: application/dns-message\r\nConnection: ");
+    out.extend_from_slice(conn.as_bytes());
+    out.extend_from_slice(b"\r\n\r\n");
+    out
 }
 
 fn format_doh_request_conn(host: &str, path: &str, query: &[u8], keep_alive: bool) -> Vec<u8> {
@@ -662,8 +728,8 @@ fn verify_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_client_config, cached_doh_config, cached_dot_config, format_doh_request,
-        parse_doh_response,
+        build_client_config, cached_doh_config, cached_dot_config, format_doh_get_request,
+        format_doh_request, parse_doh_response,
     };
 
     #[test]
@@ -673,6 +739,11 @@ mod tests {
         assert!(text.starts_with("POST /dns-query HTTP/1.1\r\n"));
         assert!(text.contains("Content-Type: application/dns-message\r\n"));
         assert!(text.contains("Content-Length: 7\r\n"));
+
+        let get_req = format_doh_get_request("dns.example", "dns-query", &[0xfb, 0xff, 0xfe]);
+        let get_text = String::from_utf8_lossy(&get_req);
+        assert!(get_text.starts_with("GET /dns-query?dns=-__- HTTP/1.1\r\n"));
+        assert!(get_text.contains("Accept: application/dns-message\r\n"));
 
         let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD";
         assert_eq!(parse_doh_response(ok).unwrap(), b"ABCD");

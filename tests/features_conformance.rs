@@ -636,7 +636,7 @@ fn axfr_streams_multiple_tcp_messages_with_chained_tsig() {
 #[test]
 #[cfg(not(feature = "tls"))]
 fn tls_flags_report_feature_gate_without_tls_feature() {
-    for flag in ["+tls", "+https"] {
+    for flag in ["+tls", "+https", "+https-get"] {
         let out = qdig_cmd().args([flag, "example.test"]).output().unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert!(String::from_utf8(out.stderr)

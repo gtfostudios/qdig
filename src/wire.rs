@@ -2048,8 +2048,11 @@ fn format_loc_precision_into(byte: u8, out: &mut String) -> bool {
     let Some(cm) = mant.checked_mul(10u64.pow(exp)) else {
         return false;
     };
-    let meters = (cm as f64) / 100.0;
-    let _ = write!(out, "{meters:.2}m");
+    if cm % 100 == 0 {
+        let _ = write!(out, "{}m", cm / 100);
+    } else {
+        let _ = write!(out, "{}.{:02}m", cm / 100, cm % 100);
+    }
     true
 }
 
@@ -2203,7 +2206,7 @@ mod tests {
         loc.extend_from_slice(&alt.to_be_bytes());
         assert_eq!(
             format_rdata(&loc, TYPE_LOC, &loc),
-            "42 21 54.000 N 71 6 18.000 W -24.00m 30.00m 100.00m 10.00m"
+            "42 21 54.000 N 71 6 18.000 W -24.00m 30m 100m 10m"
         );
 
         let mut uri = vec![0, 10, 0, 1];

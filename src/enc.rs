@@ -7,6 +7,8 @@ use crate::error::QdigError;
 
 #[cfg(not(feature = "simd"))]
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const B32HEX_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
 #[cfg(not(feature = "simd"))]
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -134,6 +136,62 @@ pub fn base64_encode(input: &[u8]) -> String {
         base64_encode_into(input, &mut out);
         out
     }
+}
+
+/// Appends RFC 4648 §5 Base64url without `=` padding directly into `out` (used by DoH GET, RFC 8484 §4.1).
+pub fn base64url_encode_nopad_into(input: &[u8], out: &mut String) {
+    if input.is_empty() {
+        return;
+    }
+    out.reserve((input.len() * 4).div_ceil(3));
+    let mut buf = [0u8; 256];
+    let (full_chunks, rem) = input.as_chunks::<3>();
+    let mut pos = 0usize;
+    for &[b0, b1, b2] in full_chunks {
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        buf[pos] = B64URL_ALPHABET[((triple >> 18) & 0x3f) as usize];
+        buf[pos + 1] = B64URL_ALPHABET[((triple >> 12) & 0x3f) as usize];
+        buf[pos + 2] = B64URL_ALPHABET[((triple >> 6) & 0x3f) as usize];
+        buf[pos + 3] = B64URL_ALPHABET[(triple & 0x3f) as usize];
+        pos += 4;
+        if pos == buf.len() {
+            if let Ok(s) = std::str::from_utf8(&buf) {
+                out.push_str(s);
+            }
+            pos = 0;
+        }
+    }
+    if !rem.is_empty() {
+        if pos + 3 > buf.len() {
+            if let Ok(s) = std::str::from_utf8(&buf[..pos]) {
+                out.push_str(s);
+            }
+            pos = 0;
+        }
+        let b0 = u32::from(rem[0]);
+        let b1 = if rem.len() > 1 { u32::from(rem[1]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8);
+        buf[pos] = B64URL_ALPHABET[((triple >> 18) & 0x3f) as usize];
+        buf[pos + 1] = B64URL_ALPHABET[((triple >> 12) & 0x3f) as usize];
+        pos += 2;
+        if rem.len() > 1 {
+            buf[pos] = B64URL_ALPHABET[((triple >> 6) & 0x3f) as usize];
+            pos += 1;
+        }
+    }
+    if pos > 0 {
+        if let Ok(s) = std::str::from_utf8(&buf[..pos]) {
+            out.push_str(s);
+        }
+    }
+}
+
+/// Encodes bytes as RFC 4648 §5 Base64url without `=` padding.
+#[must_use]
+pub fn base64url_encode_nopad(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    base64url_encode_nopad_into(input, &mut out);
+    out
 }
 
 /// Appends RFC 4648 §7 Base32hex (`0-9A-V`, no padding) directly into `out`.
@@ -571,13 +629,18 @@ pub fn json_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        base32hex_encode, base64_decode, base64_encode, format_dnssec_timestamp, format_ttl_units,
-        hex_decode, hex_upper,
+        base32hex_encode, base64_decode, base64_encode, base64url_encode_nopad,
+        format_dnssec_timestamp, format_ttl_units, hex_decode, hex_upper,
     };
 
     #[test]
     fn encoders_match_rfc4648_vectors() {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64url_encode_nopad(b""), "");
+        assert_eq!(base64url_encode_nopad(b"f"), "Zg");
+        assert_eq!(base64url_encode_nopad(b"fo"), "Zm8");
+        assert_eq!(base64url_encode_nopad(b"foo"), "Zm9v");
+        assert_eq!(base64url_encode_nopad(&[0xfb, 0xff, 0xfe]), "-__-");
         assert_eq!(base64_decode("Zm9vYmFy").unwrap(), b"foobar");
         assert_eq!(base64_decode("Zg==").unwrap(), b"f");
         assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");

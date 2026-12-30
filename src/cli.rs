@@ -88,6 +88,7 @@ pub struct Config {
     pub tsig: Option<TsigKey>,
     pub use_tls: bool,
     pub use_https: bool,
+    pub https_get: bool,
     pub https_path: String,
     pub tls_hostname: Option<String>,
     pub batch_file: Option<String>,
@@ -134,6 +135,7 @@ impl Default for Config {
             tsig: None,
             use_tls: false,
             use_https: false,
+            https_get: false,
             https_path: "/dns-query".to_string(),
             tls_hostname: None,
             batch_file: None,
@@ -188,7 +190,8 @@ pub fn help_text() -> String {
            +0x20                  Randomize QNAME ASCII casing and verify echo\n\
            +subnet=<ip/prefix>    Send EDNS Client Subnet option\n\
            +tls                   DNS-over-TLS (RFC 7858; requires --features tls)\n\
-           +https[=path]          DNS-over-HTTPS (RFC 8484; requires --features tls)\n\
+           +https[=path]          DNS-over-HTTPS POST (RFC 8484; requires --features tls)\n\
+           +https-get[=path]      DNS-over-HTTPS GET base64url (RFC 8484; requires --features tls)\n\
            +tls-hostname=<name>   Override TLS SNI / certificate hostname\n\
            +time=<sec>            Timeout per attempt (default: 5)\n\
            +tries=<n>             Number of UDP attempts (default: 3)\n\
@@ -373,8 +376,25 @@ impl Config {
             }
         }
 
-        // 2. Finalize trailing query (or bare default `. NS`).
+        // 2. Finalize trailing query (or bare default `. NS`) and apply trailing global switches.
         finalize_query(&mut cfg);
+        for prev in &mut out {
+            if cfg.display.short {
+                prev.display.short = true;
+            }
+            if cfg.display.json {
+                prev.display.json = true;
+            }
+            if cfg.display.ttlunits {
+                prev.display.ttlunits = true;
+            }
+            if cfg.keepopen {
+                prev.keepopen = true;
+            }
+            if cfg.sandbox {
+                prev.sandbox = true;
+            }
+        }
         out.push(cfg);
         Ok(out)
     }
@@ -717,6 +737,7 @@ fn parse_plus(cfg: &mut Config, raw: &str) -> Result<(), QdigError> {
             #[cfg(feature = "tls")]
             {
                 cfg.use_https = true;
+                cfg.https_get = false;
                 cfg.use_tls = false;
                 if let Some(p) = val {
                     if !p.is_empty() {
@@ -729,7 +750,34 @@ fn parse_plus(cfg: &mut Config, raw: &str) -> Result<(), QdigError> {
                 }
             }
         }
-        "nohttps" => cfg.use_https = false,
+        "https-get" => {
+            #[cfg(not(feature = "tls"))]
+            {
+                return Err(QdigError::Usage(
+                    "+https-get requires rebuilding with --features tls".into(),
+                ));
+            }
+            #[cfg(feature = "tls")]
+            {
+                cfg.use_https = true;
+                cfg.https_get = true;
+                cfg.use_tls = false;
+                if let Some(p) = val {
+                    if !p.is_empty() {
+                        cfg.https_path = if p.starts_with('/') {
+                            p.to_string()
+                        } else {
+                            format!("/{p}")
+                        };
+                    }
+                }
+            }
+        }
+        "nohttps" => {
+            cfg.use_https = false;
+            cfg.https_get = false;
+        }
+        "nohttps-get" => cfg.https_get = false,
         "tls-hostname" => {
             let v = val.ok_or_else(|| QdigError::Usage("+tls-hostname requires a host".into()))?;
             if v.is_empty() {
@@ -835,7 +883,7 @@ mod tests {
     #[test]
     fn parses_multi_query_and_batch_lines() {
         let qs = Config::parse_multi(
-            ["@127.0.0.1", "a.test", "A", "b.test", "AAAA"]
+            ["@127.0.0.1", "a.test", "A", "b.test", "AAAA", "+short"]
                 .iter()
                 .map(|s| (*s).to_string()),
         )
@@ -843,8 +891,10 @@ mod tests {
         assert_eq!(qs.len(), 2);
         assert_eq!(qs[0].qname, "a.test.");
         assert_eq!(qs[0].qtype, TYPE_A);
+        assert!(qs[0].display.short);
         assert_eq!(qs[1].qname, "b.test.");
         assert_eq!(qs[1].qtype, TYPE_AAAA);
+        assert!(qs[1].display.short);
         assert_eq!(qs[1].server.as_deref(), Some("127.0.0.1"));
 
         let base = parse(&["@127.0.0.1", "+short"]);
