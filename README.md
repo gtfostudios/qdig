@@ -1,6 +1,6 @@
 # qdig
 
-`qdig` is a fast, zero-dependency, `#![forbid(unsafe_code)]` Rust DNS query CLI with `dig`-compatible flags and structured `+json` output. It compiles to a single 580 to 705 KiB binary on Linux and Windows, parses DNS wire packets directly from borrowed byte slices, and adds opt-in hardware SIMD (`--features simd`), encrypted DNS (`--features tls`), and Linux self-sandboxing (`--features sandbox`).
+`qdig` is a fast, zero-dependency, `#![forbid(unsafe_code)]` Rust DNS query CLI with `dig`-compatible flags, structured `+json` output, and token-compact `--ai` (`+ai`) output for LLM agents. It compiles to a single 580 to 705 KiB binary on Linux and Windows, parses DNS wire packets directly from borrowed byte slices, and adds opt-in hardware SIMD (`--features simd`), encrypted DNS (`--features tls`), and Linux self-sandboxing (`--features sandbox`).
 
 Status: v0.2.0 (pre-1.0) | License: MIT OR Apache-2.0
 
@@ -70,6 +70,9 @@ qdig example.com A +trace
 # Structured JSON output
 qdig @1.1.1.1 example.com A +json
 
+# Compact agent-friendly TSV output with explicit section counts and bounded RDATA
+qdig @1.1.1.1 example.com TXT --ai --max-rr 20 --max-rdata 160
+
 # Encrypted DoH GET query (when built with --features tls)
 qdig @1.1.1.1 example.com A +https-get +tls-hostname=cloudflare-dns.com +short
 ```
@@ -84,7 +87,7 @@ Windows PowerShell note: `@` is the PowerShell splatting operator, so quote `@se
 
 - **Transport & resilience:** UDP with automatic `TC=1` fallback to TCP (`+ignore` disables fallback, `+tcp` / `+vc` forces TCP), persistent `+keepopen` pooling across TCP/DoT/DoH, streaming multi-message `AXFR`/`IXFR`, `TCP_NODELAY`, configurable `+time=`, `+tries=`, `+retry=`, `-p`, `-b addr[#port]`, `-4` / `-6`, and optional DoT (`+tls`) / DoH (`+https`, `+https-get`).
 - **Wire codec:** Zero-copy `PacketView<'a>` with loop-safe compression pointer decoding (max 128 jumps) and presentation formatters for 34 named record types (`A`, `AAAA`, `NS`, `CNAME`, `SOA`, `PTR`, `HINFO`, `MX`, `TXT`, `RP`, `LOC`, `SRV`, `NAPTR`, `OPT`, `DS`, `SSHFP`, `RRSIG`, `NSEC`, `DNSKEY`, `NSEC3`, `NSEC3PARAM`, `TLSA`, `SMIMEA`, `CSYNC`, `ZONEMD`, `SVCB`, `HTTPS`, `SPF`, `TSIG`, `IXFR`, `AXFR`, `ANY`, `URI`, `CAA`) plus RFC 3597 `TYPE<n>` / `\#`.
-- **Auth, EDNS0 & IDNA:** Pure-Rust RFC 8945 TSIG signing & verification (`-y [alg:]name:b64`, `hmac-sha256`/`384`/`512`), DNS Cookies (`+cookie`, RFC 7873), `0x20` case randomization (`+0x20`), IDNA2008 Punycode (RFC 3492), `+dnssec`, `+edns[=0]` / `+noedns`, `+bufsize=`, `+nsid`, `+subnet=ip/prefix`, `EDE` (RFC 8914), `+ttlunits`, `+search`, `-f` batch files, and `+json`.
+- **Auth, EDNS0 & IDNA:** Pure-Rust RFC 8945 TSIG signing & verification (`-y [alg:]name:b64`, `hmac-sha256`/`384`/`512`), DNS Cookies (`+cookie`, RFC 7873), `0x20` case randomization (`+0x20`), IDNA2008 Punycode (RFC 3492), `+dnssec`, `+edns[=0]` / `+noedns`, `+bufsize=`, `+nsid`, `+subnet=ip/prefix`, `EDE` (RFC 8914), `+ttlunits`, `+search`, `-f` batch files, `+json`, and `--ai` (`+ai`, `--max-rr`, `--max-rdata`).
 - **System resolver discovery:** Parses `/etc/resolv.conf` (`search`, `domain`, `ndots`, `timeout`, `attempts`, `use-vc`, safe IPv6 `%zone`) on Unix and uses a 4-tier zero-`unsafe` discovery chain on Windows (`Get-DnsClientServerAddress`, `netsh`, registry, `ipconfig /all`).
 - **Compatibility details:** `DS`, `SMIMEA`, and `ZONEMD` hex digests print contiguously without BIND9's visual 56-character space wrap. See [COMPATIBILITY.md](COMPATIBILITY.md) and the upstream [BIND9 `dig` manual](https://bind9.readthedocs.io/en/latest/manpages.html#dig-dns-lookup-utility).
 

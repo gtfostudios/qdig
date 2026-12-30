@@ -2,6 +2,11 @@
 
 All notable changes to `qdig` are documented here. Versioning follows SemVer 2.0.0 (`0.MINOR.PATCH` pre-1.0).
 
+## Unreleased
+
+### Added
+- Agent-compact `--ai` (`+ai` / `+noai`) output mode emitting a single `@qdig` summary header (status, timing, server, transport, EDNS/NSID/EDE/TSIG metadata), schema-once `#answer`/`#authority`/`#additional` TSV sections with explicit `[shown/total]` counts, bounded defaults (`--max-rr 20`, `--max-rdata 160` with 60/40 middle-truncation and single-line sanitization), `> omitted=` follow-up receipts, and single-line `!err dns:` stderr diagnostics.
+
 ## 0.2.0 - 2026-12-30
 
 ### Added
