@@ -51,10 +51,23 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "qdig"
 version = "0.1.0"
 dependencies = [
+ "qdig-sandbox",
+ "qdig-simd",
  "rustls",
  "rustls-pki-types",
  "webpki-roots",
 ]
+
+[[package]]
+name = "qdig-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "qdig-simd"
+version = "0.1.0"
 
 [[package]]
 name = "ring"

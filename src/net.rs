@@ -9,11 +9,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs,
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::{Config, IpVersion};
+use crate::crypto::PreparedHmac;
 use crate::error::QdigError;
 use crate::resolv;
 use crate::wire::{
-    encode_query_vec, randomize_qname_case, verify_tsig, PacketView, QuerySpec, TYPE_A, TYPE_AAAA,
-    TYPE_AXFR, TYPE_IXFR, TYPE_NS, TYPE_SOA,
+    encode_query, encode_query_vec, extract_soa_serial_wire, header_tc, randomize_qname_case,
+    validate_reply_header_and_question, verify_tsig, verify_tsig_prepared, PacketView, QuerySpec,
+    TYPE_A, TYPE_AAAA, TYPE_AXFR, TYPE_IXFR, TYPE_NS, TYPE_SOA,
 };
 
 /// Built-in public IANA root hint IPv4 addresses (`a`-`f.root-servers.net`).
@@ -78,10 +80,12 @@ pub struct ExchangeResult {
     pub tsig_error: Option<String>,
 }
 
-/// Persistent TCP connection pool used by `+keepopen` across batch/multi-query runs.
+/// Persistent TCP/TLS connection pool used by `+keepopen` across batch/multi-query runs.
 #[derive(Debug, Default)]
 pub struct TcpPool {
     streams: HashMap<SocketAddr, TcpStream>,
+    #[cfg(feature = "tls")]
+    tls: crate::tls::TlsPool,
 }
 
 impl TcpPool {
@@ -101,10 +105,6 @@ fn next_entropy() -> u64 {
         .map_or(0, |d| d.as_nanos());
     h.write_u128(s);
     h.finish()
-}
-
-fn next_txid() -> u16 {
-    (next_entropy() & 0xffff) as u16
 }
 
 fn now_unix() -> u64 {
@@ -180,7 +180,7 @@ fn resolve_servers_with_warnings(cfg: &Config) -> Result<(ServerList, Vec<String
     Ok(resolv::system_socket_addrs(cfg.ip_version, cfg.port))
 }
 
-fn prepare_cookie(cfg: &Config) -> (Option<Vec<u8>>, Option<[u8; 8]>) {
+fn prepare_cookie(cfg: &Config, entropy: u64) -> (Option<Vec<u8>>, Option<[u8; 8]>) {
     if let Some(c) = &cfg.cookie {
         let mut client = [0u8; 8];
         if c.len() >= 8 {
@@ -188,7 +188,12 @@ fn prepare_cookie(cfg: &Config) -> (Option<Vec<u8>>, Option<[u8; 8]>) {
         }
         (Some(c.clone()), Some(client))
     } else if cfg.cookie_auto {
-        let client = next_entropy().to_le_bytes();
+        // Mix entropy with SplitMix64 finalizer so cookie bytes are independent of TXID bits.
+        let mut z = entropy.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let client = z.to_le_bytes();
         (Some(client.to_vec()), Some(client))
     } else {
         (None, None)
@@ -230,13 +235,14 @@ pub fn execute_query_with_pool(
     let (servers, mut sys_warnings) = resolve_servers_with_warnings(cfg)?;
 
     let candidates = if cfg.search {
-        let rcfg = resolv::system_resolver_config();
+        let rcfg = resolv::system_resolver_config_cached();
         resolv::expand_search_list(&cfg.raw_qname, cfg.explicit_fqdn, &rcfg.search, rcfg.ndots)
     } else {
         vec![cfg.qname.clone()]
     };
 
     let mut last_res = None;
+    let multi_cand = candidates.len() > 1;
     for candidate in candidates {
         let mut res = execute_single_qname(cfg, &servers, &candidate, pool)?;
         if !sys_warnings.is_empty() {
@@ -244,7 +250,11 @@ pub fn execute_query_with_pool(
             merged.append(&mut res.warnings);
             res.warnings = merged;
         }
-        let is_nxdomain = PacketView::parse(&res.bytes).is_ok_and(|p| p.header.rcode == 3);
+        // Only check NXDOMAIN when there are additional search-list candidates to try.
+        let is_nxdomain = multi_cand
+            && res.bytes.len() >= 12
+            && ((res.bytes[3] & 0x0f) == 3)
+            && PacketView::parse(&res.bytes).is_ok_and(|p| p.header.rcode == 3);
         last_res = Some(res);
         if !is_nxdomain {
             break;
@@ -259,35 +269,47 @@ fn execute_single_qname(
     qname: &str,
     pool: &mut TcpPool,
 ) -> Result<ExchangeResult, QdigError> {
-    let txid = next_txid();
-    let wire_qname = if cfg.bit_flip_0x20 {
-        randomize_qname_case(qname, next_entropy())
+    // Draw a single OS-seeded entropy word per query (instead of 3 separate RandomState syscalls).
+    let entropy = next_entropy();
+    let txid = (entropy & 0xffff) as u16;
+    let wire_qname_owned: String;
+    let wire_qname: &str = if cfg.bit_flip_0x20 {
+        wire_qname_owned = randomize_qname_case(qname, entropy ^ 0xa076_1d64_78bd_642f);
+        &wire_qname_owned
     } else {
-        qname.to_string()
+        qname
     };
-    let (cookie_bytes, sent_cookie) = prepare_cookie(cfg);
-    let now = now_unix();
-    let (query, req_mac) = encode_query_vec(
-        &QuerySpec {
-            id: txid,
-            qname: &wire_qname,
-            qtype: cfg.qtype,
-            qclass: cfg.qclass,
-            rd: cfg.rd,
-            ad: cfg.ad,
-            cd: cfg.cd,
-            edns: cfg.edns,
-            udp_bufsize: cfg.udp_bufsize,
-            do_bit: cfg.dnssec,
-            nsid: cfg.nsid,
-            subnet: cfg.subnet,
-            cookie: cookie_bytes.as_deref(),
-        },
-        cfg.tsig.as_ref(),
-        now,
-    )?;
+    let (cookie_bytes, sent_cookie) = prepare_cookie(cfg, entropy);
+    let now = if cfg.tsig.is_some() { now_unix() } else { 0 };
+    let spec = QuerySpec {
+        id: txid,
+        qname: wire_qname,
+        qtype: cfg.qtype,
+        qclass: cfg.qclass,
+        rd: cfg.rd,
+        ad: cfg.ad,
+        cd: cfg.cd,
+        edns: cfg.edns,
+        udp_bufsize: cfg.udp_bufsize,
+        do_bit: cfg.dnssec,
+        nsid: cfg.nsid,
+        subnet: cfg.subnet,
+        cookie: cookie_bytes.as_deref(),
+    };
 
-    let mut res = query_targets(servers, &query, txid, &wire_qname, cfg, pool)?;
+    // Fast path: encode directly into stack [u8; 512] with zero heap allocation when TSIG is unused.
+    let mut stack_q = [0u8; 512];
+    let heap_q: Vec<u8>;
+    let (query, req_mac): (&[u8], Option<Vec<u8>>) = if let Some(key) = cfg.tsig.as_ref() {
+        let (q, mac) = encode_query_vec(&spec, Some(key), now)?;
+        heap_q = q;
+        (&heap_q, mac)
+    } else {
+        let n = encode_query(&mut stack_q, &spec)?;
+        (&stack_q[..n], None)
+    };
+
+    let mut res = query_targets(servers, query, txid, wire_qname, cfg, pool)?;
     res.sent_cookie = sent_cookie;
 
     if let Some(key) = &cfg.tsig {
@@ -307,24 +329,29 @@ fn execute_single_qname(
     Ok(res)
 }
 
-/// Executes an `AXFR` or `IXFR` zone transfer over TCP, collecting all messages until closing SOA.
+/// Executes an `AXFR` or `IXFR` zone transfer over TCP, streaming each verified frame
+/// directly to `on_frame` for constant `O(1)` memory on large zones.
 ///
 /// # Errors
 /// Returns [`QdigError::NoReply`] or [`QdigError::Protocol`] on transport or framing errors.
-pub fn execute_xfr(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
+pub fn execute_xfr_streaming<F>(cfg: &Config, mut on_frame: F) -> Result<(), QdigError>
+where
+    F: FnMut(ExchangeResult, &PacketView<'_>),
+{
     let (servers, sys_warnings) = resolve_servers_with_warnings(cfg)?;
     let mut warnings = sys_warnings;
     if cfg.bind_addr.is_some() {
         warnings.push(bind_addr_tcp_warning("AXFR/IXFR TCP transfer"));
     }
 
-    let txid = next_txid();
+    let entropy = next_entropy();
+    let txid = (entropy & 0xffff) as u16;
     let wire_qname = if cfg.bit_flip_0x20 {
-        randomize_qname_case(&cfg.qname, next_entropy())
+        randomize_qname_case(&cfg.qname, entropy ^ 0xa076_1d64_78bd_642f)
     } else {
         cfg.qname.clone()
     };
-    let (cookie_bytes, sent_cookie) = prepare_cookie(cfg);
+    let (cookie_bytes, sent_cookie) = prepare_cookie(cfg, entropy);
     let now = now_unix();
     let (query, req_mac) = encode_query_vec(
         &QuerySpec {
@@ -346,10 +373,18 @@ pub fn execute_xfr(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
         now,
     )?;
 
+    // Precompute HMAC ipad/opad midstates once across all zone-transfer messages.
+    let prepared_hmac = cfg
+        .tsig
+        .as_ref()
+        .map(|k| PreparedHmac::new(k.alg, &k.secret));
+
     let mut last_err = String::from("no servers could be reached");
     for &(addr, ref label) in &servers {
         let start = Instant::now();
-        match stream_xfr_tcp(
+        let mut prev_mac = req_mac.clone().unwrap_or_default();
+        let mut first_frame_warnings = std::mem::take(&mut warnings);
+        match stream_xfr_tcp_streaming(
             addr,
             &query,
             txid,
@@ -358,20 +393,16 @@ pub fn execute_xfr(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
             cfg.qclass,
             cfg.bit_flip_0x20,
             cfg.timeout,
-        ) {
-            Ok(frames) => {
-                let mut prev_mac = req_mac.clone().unwrap_or_default();
-                let mut results = Vec::with_capacity(frames.len());
-                for (i, bytes) in frames.into_iter().enumerate() {
-                    let mut msg_warnings = if i == 0 {
-                        std::mem::take(&mut warnings)
-                    } else {
-                        Vec::new()
-                    };
-                    let (tsig_verified, tsig_error) = if let Some(key) = &cfg.tsig {
-                        let pkt = PacketView::parse(&bytes)?;
+            |idx, bytes, pkt| {
+                let mut msg_warnings = if idx == 0 {
+                    std::mem::take(&mut first_frame_warnings)
+                } else {
+                    Vec::new()
+                };
+                let (tsig_verified, tsig_error) =
+                    if let (Some(key), Some(hmac)) = (&cfg.tsig, &prepared_hmac) {
                         // RFC 8945 §5.3.1: subsequent transfer messages verify with timers-only chaining.
-                        match verify_tsig(&pkt, key, &prev_mac, now, i > 0) {
+                        match verify_tsig_prepared(pkt, key, hmac, &prev_mac, now, idx > 0) {
                             Ok(mac) => {
                                 prev_mac = mac;
                                 (Some(true), None)
@@ -384,22 +415,26 @@ pub fn execute_xfr(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
                     } else {
                         (None, None)
                     };
-                    results.push(ExchangeResult {
-                        bytes,
-                        server_addr: addr,
-                        server_label: label.clone(),
-                        proto: Proto::Tcp,
-                        elapsed: start.elapsed(),
-                        truncated_fallback: false,
-                        warnings: msg_warnings,
-                        sent_cookie,
-                        tsig_verified,
-                        tsig_error,
-                    });
-                }
-                return Ok(results);
+                let res = ExchangeResult {
+                    bytes,
+                    server_addr: addr,
+                    server_label: label.clone(),
+                    proto: Proto::Tcp,
+                    elapsed: start.elapsed(),
+                    truncated_fallback: false,
+                    warnings: msg_warnings,
+                    sent_cookie,
+                    tsig_verified,
+                    tsig_error,
+                };
+                on_frame(res, pkt);
+            },
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                warnings = first_frame_warnings;
+                last_err = e.to_string();
             }
-            Err(e) => last_err = e.to_string(),
         }
     }
     Err(QdigError::NoReply(format!(
@@ -407,8 +442,18 @@ pub fn execute_xfr(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
     )))
 }
 
+/// Executes an `AXFR` or `IXFR` zone transfer over TCP, collecting all messages until closing SOA.
+///
+/// # Errors
+/// Returns [`QdigError::NoReply`] or [`QdigError::Protocol`] on transport or framing errors.
+pub fn execute_xfr(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
+    let mut results = Vec::new();
+    execute_xfr_streaming(cfg, |res, _pkt| results.push(res))?;
+    Ok(results)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn stream_xfr_tcp(
+fn stream_xfr_tcp_streaming<F>(
     addr: SocketAddr,
     query: &[u8],
     txid: u16,
@@ -417,22 +462,20 @@ fn stream_xfr_tcp(
     qclass: u16,
     exact_case: bool,
     timeout: Duration,
-) -> Result<Vec<Vec<u8>>, QdigError> {
+    mut on_msg: F,
+) -> Result<(), QdigError>
+where
+    F: FnMut(usize, Vec<u8>, &PacketView<'_>),
+{
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| QdigError::NoReply(e.to_string()))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_read_timeout(Some(timeout));
 
-    let len_prefix = (query.len() as u16).to_be_bytes();
-    let mut frame = Vec::with_capacity(2 + query.len());
-    frame.extend_from_slice(&len_prefix);
-    frame.extend_from_slice(query);
-    stream
-        .write_all(&frame)
-        .map_err(|e| QdigError::NoReply(e.to_string()))?;
+    write_tcp_dns_frame(&mut stream, query).map_err(|e| QdigError::NoReply(e.to_string()))?;
 
-    let mut messages = Vec::new();
+    let mut received = 0usize;
     let mut soa_count = 0usize;
     let mut opening_soa_serial: Option<u32> = None;
 
@@ -440,7 +483,7 @@ fn stream_xfr_tcp(
         let mut rlen_b = [0u8; 2];
         match stream.read_exact(&mut rlen_b) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !messages.is_empty() => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && received > 0 => break,
             Err(e) => return Err(QdigError::NoReply(e.to_string())),
         }
         let rlen = usize::from(u16::from_be_bytes(rlen_b));
@@ -452,38 +495,47 @@ fn stream_xfr_tcp(
             .read_exact(&mut resp)
             .map_err(|e| QdigError::NoReply(e.to_string()))?;
 
-        let pkt = PacketView::parse(&resp)?;
-        if idx == 0 {
-            if !pkt.header.matches_id(txid) {
-                return Err(QdigError::Protocol("XFR response TXID mismatch".into()));
-            }
-            if !pkt.questions.is_empty() {
-                let matched = if exact_case {
-                    pkt.matches_question_exact(qname, qtype, qclass)
-                } else {
-                    pkt.matches_question(qname, qtype, qclass)
-                };
-                if !matched {
-                    return Err(QdigError::Protocol("XFR response question mismatch".into()));
+        // Parse once per XFR frame (validate + SOA check + TSIG + render all reuse this PacketView).
+        let (rcode, last_is_opening_soa, single_ixfr_uptodate) = {
+            let pkt = PacketView::parse(&resp)?;
+            if idx == 0 {
+                if !pkt.header.matches_id(txid) {
+                    return Err(QdigError::Protocol("XFR response TXID mismatch".into()));
+                }
+                if !pkt.questions.is_empty() {
+                    let matched = if exact_case {
+                        pkt.matches_question_exact(qname, qtype, qclass)
+                    } else {
+                        pkt.matches_question(qname, qtype, qclass)
+                    };
+                    if !matched {
+                        return Err(QdigError::Protocol("XFR response question mismatch".into()));
+                    }
                 }
             }
-        }
 
-        let rcode = pkt.header.rcode;
-        for rr in &pkt.answers {
-            if rr.rtype == TYPE_SOA {
-                soa_count += 1;
-                if opening_soa_serial.is_none() {
-                    opening_soa_serial = extract_soa_serial(&pkt, rr);
+            let rcode = pkt.header.rcode;
+            for rr in &pkt.answers {
+                if rr.rtype == TYPE_SOA {
+                    soa_count += 1;
+                    if opening_soa_serial.is_none() {
+                        opening_soa_serial =
+                            extract_soa_serial_wire(pkt.raw, rr.rdata_offset, rr.rdata.len());
+                    }
                 }
             }
-        }
-        let last_is_opening_soa = pkt.answers.last().is_some_and(|rr| {
-            rr.rtype == TYPE_SOA && extract_soa_serial(&pkt, rr) == opening_soa_serial
-        });
-        let single_ixfr_uptodate =
-            qtype == TYPE_IXFR && idx == 0 && soa_count == 1 && pkt.answers.len() == 1;
-        messages.push(resp);
+            let last_is_opening_soa = pkt.answers.last().is_some_and(|rr| {
+                rr.rtype == TYPE_SOA
+                    && extract_soa_serial_wire(pkt.raw, rr.rdata_offset, rr.rdata.len())
+                        == opening_soa_serial
+            });
+            let single_ixfr_uptodate =
+                qtype == TYPE_IXFR && idx == 0 && soa_count == 1 && pkt.answers.len() == 1;
+            let bytes_copy = resp.clone();
+            on_msg(idx, bytes_copy, &pkt);
+            (rcode, last_is_opening_soa, single_ixfr_uptodate)
+        };
+        received += 1;
 
         if rcode != 0 || single_ixfr_uptodate || (soa_count >= 2 && last_is_opening_soa) {
             break;
@@ -493,17 +545,26 @@ fn stream_xfr_tcp(
         }
     }
 
-    if messages.is_empty() {
+    if received == 0 {
         return Err(QdigError::NoReply("empty zone transfer response".into()));
     }
-    Ok(messages)
+    Ok(())
 }
 
-fn extract_soa_serial(pkt: &PacketView<'_>, rr: &crate::wire::RrView<'_>) -> Option<u32> {
-    let text = pkt.format_rdata(rr);
-    text.split_ascii_whitespace()
-        .nth(2)
-        .and_then(|s| s.parse::<u32>().ok())
+/// Writes a 2-byte big-endian length-prefixed DNS TCP frame without heap-allocating for `<= 512` B queries.
+fn write_tcp_dns_frame(stream: &mut TcpStream, query: &[u8]) -> io::Result<()> {
+    let len_prefix = (query.len() as u16).to_be_bytes();
+    if query.len() <= 512 {
+        let mut stack_frame = [0u8; 514];
+        stack_frame[0..2].copy_from_slice(&len_prefix);
+        stack_frame[2..2 + query.len()].copy_from_slice(query);
+        stream.write_all(&stack_frame[..2 + query.len()])
+    } else {
+        let mut frame = Vec::with_capacity(2 + query.len());
+        frame.extend_from_slice(&len_prefix);
+        frame.extend_from_slice(query);
+        stream.write_all(&frame)
+    }
 }
 
 /// Executes iterative delegation trace (`+trace`), starting at `@server` or IPv4+IPv6 root hints.
@@ -522,17 +583,23 @@ pub fn execute_trace(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
     trace_cfg.rd = false; // iterative trace sends RD=0
 
     for _ in 0..20 {
-        let txid = next_txid();
-        let wire_qname = if trace_cfg.bit_flip_0x20 {
-            randomize_qname_case(&trace_cfg.qname, next_entropy())
+        let entropy = next_entropy();
+        let txid = (entropy & 0xffff) as u16;
+        let wire_qname_owned: String;
+        let wire_qname: &str = if trace_cfg.bit_flip_0x20 {
+            wire_qname_owned =
+                randomize_qname_case(&trace_cfg.qname, entropy ^ 0xa076_1d64_78bd_642f);
+            &wire_qname_owned
         } else {
-            trace_cfg.qname.clone()
+            &trace_cfg.qname
         };
-        let (cookie_bytes, sent_cookie) = prepare_cookie(&trace_cfg);
-        let (query, _mac) = encode_query_vec(
+        let (cookie_bytes, sent_cookie) = prepare_cookie(&trace_cfg, entropy);
+        let mut stack_q = [0u8; 512];
+        let qlen = encode_query(
+            &mut stack_q,
             &QuerySpec {
                 id: txid,
-                qname: &wire_qname,
+                qname: wire_qname,
                 qtype: trace_cfg.qtype,
                 qclass: trace_cfg.qclass,
                 rd: false,
@@ -545,14 +612,12 @@ pub fn execute_trace(cfg: &Config) -> Result<Vec<ExchangeResult>, QdigError> {
                 subnet: trace_cfg.subnet,
                 cookie: cookie_bytes.as_deref(),
             },
-            None,
-            now_unix(),
         )?;
         let mut res = query_targets(
             &current_servers,
-            &query,
+            &stack_q[..qlen],
             txid,
-            &wire_qname,
+            wire_qname,
             &trace_cfg,
             &mut pool,
         )?;
@@ -635,7 +700,7 @@ fn query_targets(
                 if cfg.bind_addr.is_some() {
                     warnings.push(bind_addr_tcp_warning("DoT (+tls)"));
                 }
-                match crate::tls::exchange_dot(
+                match crate::tls::exchange_dot_pooled(
                     addr,
                     sni,
                     query,
@@ -645,6 +710,8 @@ fn query_targets(
                     cfg.qclass,
                     exact_case,
                     cfg.timeout,
+                    cfg.keepopen,
+                    &mut pool.tls,
                 ) {
                     Ok(bytes) => {
                         return Ok(ExchangeResult {
@@ -671,7 +738,7 @@ fn query_targets(
                 if cfg.bind_addr.is_some() {
                     warnings.push(bind_addr_tcp_warning("DoH (+https)"));
                 }
-                match crate::tls::exchange_doh(
+                match crate::tls::exchange_doh_pooled(
                     addr,
                     host,
                     &cfg.https_path,
@@ -682,6 +749,8 @@ fn query_targets(
                     cfg.qclass,
                     exact_case,
                     cfg.timeout,
+                    cfg.keepopen,
+                    &mut pool.tls,
                 ) {
                     Ok(bytes) => {
                         return Ok(ExchangeResult {
@@ -751,7 +820,7 @@ fn query_targets(
                 cfg.bind_addr,
             ) {
                 Ok(bytes) => {
-                    let is_tc = PacketView::parse(&bytes).is_ok_and(|p| p.header.tc);
+                    let is_tc = header_tc(&bytes);
                     if is_tc && !cfg.ignore_tc {
                         let mut warnings = Vec::new();
                         if cfg.bind_addr.is_some() {
@@ -869,15 +938,10 @@ fn exchange_udp(
                     continue;
                 }
                 let slice = &recv_buf[..n];
-                if let Ok(pkt) = PacketView::parse(slice) {
-                    let q_ok = if exact_case {
-                        pkt.matches_question_exact(qname, qtype, qclass)
-                    } else {
-                        pkt.matches_question(qname, qtype, qclass)
-                    };
-                    if pkt.header.matches_id(txid) && q_ok {
-                        return Ok(slice.to_vec());
-                    }
+                // Zero-allocation RFC 5452 header + Question 0 check (skips parsing RR sections here).
+                if validate_reply_header_and_question(slice, txid, qname, qtype, qclass, exact_case)
+                {
+                    return Ok(slice.to_vec());
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -972,13 +1036,7 @@ fn send_recv_tcp_once(
     };
 
     let _ = stream.set_write_timeout(Some(rem_time()?));
-    let len_prefix = (query.len() as u16).to_be_bytes();
-    let mut frame = Vec::with_capacity(2 + query.len());
-    frame.extend_from_slice(&len_prefix);
-    frame.extend_from_slice(query);
-    stream
-        .write_all(&frame)
-        .map_err(|e| QdigError::NoReply(e.to_string()))?;
+    write_tcp_dns_frame(stream, query).map_err(|e| QdigError::NoReply(e.to_string()))?;
 
     let _ = stream.set_read_timeout(Some(rem_time()?));
     let mut rlen_b = [0u8; 2];
@@ -995,13 +1053,7 @@ fn send_recv_tcp_once(
         .read_exact(&mut resp)
         .map_err(|e| QdigError::NoReply(e.to_string()))?;
 
-    let pkt = PacketView::parse(&resp)?;
-    let q_ok = if exact_case {
-        pkt.matches_question_exact(qname, qtype, qclass)
-    } else {
-        pkt.matches_question(qname, qtype, qclass)
-    };
-    if !pkt.header.matches_id(txid) || !q_ok {
+    if !validate_reply_header_and_question(&resp, txid, qname, qtype, qclass, exact_case) {
         return Err(QdigError::Protocol(if exact_case {
             "TCP response does not match query TXID/question (or 0x20 case mismatch)".into()
         } else {

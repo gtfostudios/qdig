@@ -1,8 +1,8 @@
-//! Error types mapped directly to BIND9 `dig` exit codes.
+//! CLI, transport, and DNS wire error types with standard DNS CLI exit codes.
 
 use std::fmt;
 
-/// CLI, transport, and DNS wire errors mapped to `dig`-compatible exit codes.
+/// CLI, transport, and DNS wire errors mapped to standard DNS CLI exit codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QdigError {
     Usage(String),
@@ -12,7 +12,7 @@ pub enum QdigError {
 }
 
 impl QdigError {
-    /// Returns the BIND9 `dig`-compatible exit code.
+    /// Returns the process exit code (`1` usage, `8` batch error, `9` no reply, `10` protocol error).
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self {

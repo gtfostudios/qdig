@@ -11,14 +11,18 @@ pub enum TsigAlg {
 }
 
 impl TsigAlg {
-    /// Parses a CLI algorithm name (case-insensitive, trailing dot optional).
+    /// Parses a CLI algorithm name (case-insensitive, trailing dot optional) with zero allocation.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim_end_matches('.').to_ascii_lowercase().as_str() {
-            "hmac-sha256" => Some(Self::HmacSha256),
-            "hmac-sha384" => Some(Self::HmacSha384),
-            "hmac-sha512" => Some(Self::HmacSha512),
-            _ => None,
+        let trimmed = s.trim_end_matches('.');
+        if trimmed.eq_ignore_ascii_case("hmac-sha256") {
+            Some(Self::HmacSha256)
+        } else if trimmed.eq_ignore_ascii_case("hmac-sha384") {
+            Some(Self::HmacSha384)
+        } else if trimmed.eq_ignore_ascii_case("hmac-sha512") {
+            Some(Self::HmacSha512)
+        } else {
+            None
         }
     }
 
@@ -104,6 +108,7 @@ impl TsigKey {
 }
 
 /// Constant-time equality comparison for MAC verification.
+/// Uses `black_box` to prevent LLVM from introducing short-circuiting branches.
 #[must_use]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -113,13 +118,129 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
+}
+
+/// Precomputed HMAC ipad/opad midstates for amortized signing/verification across
+/// multi-message AXFR/IXFR streams and `-f` batch runs (halves SHA compression calls on small packets).
+#[derive(Clone)]
+pub enum PreparedHmac {
+    Sha256 {
+        inner: Sha256,
+        outer: Sha256,
+    },
+    Sha384 {
+        inner: Sha512Core,
+        outer: Sha512Core,
+    },
+    Sha512 {
+        inner: Sha512Core,
+        outer: Sha512Core,
+    },
+}
+
+impl PreparedHmac {
+    /// Precomputes HMAC ipad/opad block compressions once for `alg` + `key`.
+    #[must_use]
+    pub fn new(alg: TsigAlg, key: &[u8]) -> Self {
+        match alg {
+            TsigAlg::HmacSha256 => {
+                let mut k_block = [0u8; 64];
+                if key.len() > 64 {
+                    let hashed = sha256(key);
+                    k_block[..32].copy_from_slice(&hashed);
+                } else {
+                    k_block[..key.len()].copy_from_slice(key);
+                }
+                let mut ipad = [0u8; 64];
+                let mut opad = [0u8; 64];
+                for i in 0..64 {
+                    ipad[i] = k_block[i] ^ 0x36;
+                    opad[i] = k_block[i] ^ 0x5c;
+                }
+                let mut inner = Sha256::new();
+                inner.update(&ipad);
+                let mut outer = Sha256::new();
+                outer.update(&opad);
+                Self::Sha256 { inner, outer }
+            }
+            TsigAlg::HmacSha384 => {
+                let (inner, outer) = prepare_512_hmac(H384_INIT, 48, key);
+                Self::Sha384 { inner, outer }
+            }
+            TsigAlg::HmacSha512 => {
+                let (inner, outer) = prepare_512_hmac(H512_INIT, 64, key);
+                Self::Sha512 { inner, outer }
+            }
+        }
+    }
+
+    /// Computes HMAC over `parts` by cloning the precomputed ipad/opad midstates.
+    #[must_use]
+    pub fn hmac_parts(&self, parts: &[&[u8]]) -> Vec<u8> {
+        match self {
+            Self::Sha256 { inner, outer } => {
+                let mut i = inner.clone();
+                for p in parts {
+                    i.update(p);
+                }
+                let inner_hash = i.finalize();
+                let mut o = outer.clone();
+                o.update(&inner_hash);
+                o.finalize().to_vec()
+            }
+            Self::Sha384 { inner, outer } => {
+                let mut i = inner.clone();
+                for p in parts {
+                    i.update(p);
+                }
+                let inner_hash = i.finalize_raw();
+                let mut o = outer.clone();
+                o.update(&inner_hash[..48]);
+                o.finalize_raw()[..48].to_vec()
+            }
+            Self::Sha512 { inner, outer } => {
+                let mut i = inner.clone();
+                for p in parts {
+                    i.update(p);
+                }
+                let inner_hash = i.finalize_raw();
+                let mut o = outer.clone();
+                o.update(&inner_hash);
+                o.finalize_raw().to_vec()
+            }
+        }
+    }
+}
+
+fn prepare_512_hmac(init: [u64; 8], out_len: usize, key: &[u8]) -> (Sha512Core, Sha512Core) {
+    let mut k_block = [0u8; 128];
+    if key.len() > 128 {
+        let mut hk = Sha512Core::new(init);
+        hk.update(key);
+        let hashed = hk.finalize_raw();
+        k_block[..out_len].copy_from_slice(&hashed[..out_len]);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 128];
+    let mut opad = [0u8; 128];
+    for i in 0..128 {
+        ipad[i] = k_block[i] ^ 0x36;
+        opad[i] = k_block[i] ^ 0x5c;
+    }
+    let mut inner = Sha512Core::new(init);
+    inner.update(&ipad);
+    let mut outer = Sha512Core::new(init);
+    outer.update(&opad);
+    (inner, outer)
 }
 
 // ---------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4)
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "simd"))]
 const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -135,7 +256,8 @@ const H256_INIT: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-struct Sha256 {
+#[derive(Clone)]
+pub struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -161,19 +283,18 @@ impl Sha256 {
             data = &data[take..];
             if self.buf_len == 64 {
                 let block = self.buf;
-                compress_256(&mut self.state, &block);
+                compress_256_blocks(&mut self.state, std::slice::from_ref(&block));
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            compress_256(&mut self.state, &block);
-            data = &data[64..];
+        // Compress full 64-byte blocks directly from the input slice (no stack copy).
+        let (blocks, rem) = data.as_chunks::<64>();
+        if !blocks.is_empty() {
+            compress_256_blocks(&mut self.state, blocks);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
@@ -184,13 +305,13 @@ impl Sha256 {
         if self.buf_len > 56 {
             self.buf[self.buf_len..64].fill(0);
             let block = self.buf;
-            compress_256(&mut self.state, &block);
+            compress_256_blocks(&mut self.state, std::slice::from_ref(&block));
             self.buf_len = 0;
         }
         self.buf[self.buf_len..56].fill(0);
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buf;
-        compress_256(&mut self.state, &block);
+        compress_256_blocks(&mut self.state, std::slice::from_ref(&block));
 
         let mut out = [0u8; 32];
         for (i, &w) in self.state.iter().enumerate() {
@@ -200,6 +321,21 @@ impl Sha256 {
     }
 }
 
+#[inline]
+fn compress_256_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    #[cfg(feature = "simd")]
+    {
+        qdig_simd::sha256_compress(state, blocks);
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        for block in blocks {
+            compress_256(state, block);
+        }
+    }
+}
+
+#[cfg(not(feature = "simd"))]
 fn compress_256(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for (i, word) in w[..16].iter_mut().enumerate() {
@@ -398,7 +534,8 @@ const H512_INIT: [u64; 8] = [
     0x5be0cd19137e2179,
 ];
 
-struct Sha512Core {
+#[derive(Clone)]
+pub struct Sha512Core {
     state: [u64; 8],
     buf: [u8; 128],
     buf_len: usize,
@@ -428,15 +565,14 @@ impl Sha512Core {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 128 {
-            let mut block = [0u8; 128];
-            block.copy_from_slice(&data[..128]);
-            compress_512(&mut self.state, &block);
-            data = &data[128..];
+        // Compress full 128-byte blocks directly from the input slice (no stack copy).
+        let (blocks, rem) = data.as_chunks::<128>();
+        for block in blocks {
+            compress_512(&mut self.state, block);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 

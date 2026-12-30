@@ -1,0 +1,11 @@
+[package]
+name = "qdig-sandbox"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Optional unprivileged Linux Landlock + W^X seccomp-bpf self-sandbox for qdig"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

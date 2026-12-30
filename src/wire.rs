@@ -1,10 +1,14 @@
 //! Zero-copy RFC 1035 / 6891 / 4034 / 5155 / 9460 / 8914 DNS wire encoder and parser.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
-use crate::crypto::{ct_eq, TsigAlg, TsigKey};
-use crate::enc::{base32hex_encode, base64_encode, format_dnssec_timestamp, hex_lower, hex_upper};
+use crate::crypto::{ct_eq, PreparedHmac, TsigAlg, TsigKey};
+use crate::enc::{
+    base32hex_encode_into, base64_encode_into, format_dnssec_timestamp_into, hex_lower_into,
+    hex_upper_into,
+};
 use crate::error::QdigError;
 use crate::idna::domain_to_ascii;
 
@@ -55,10 +59,18 @@ const OPT_EDE: u16 = 15;
 
 const MAX_POINTER_JUMPS: usize = 128;
 
-/// Parses a DNS RR type mnemonic (or `TYPE<n>`) into its numeric value.
+/// Parses a DNS RR type mnemonic (or `TYPE<n>`) into its numeric value with zero heap allocation.
 #[must_use]
 pub fn parse_qtype(s: &str) -> Option<u16> {
-    match s.to_ascii_uppercase().as_str() {
+    if s.len() > 16 || !s.is_ascii() {
+        return None;
+    }
+    let mut upper = [0u8; 16];
+    for (dst, &src) in upper.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    let up = std::str::from_utf8(&upper[..s.len()]).ok()?;
+    match up {
         "A" => Some(TYPE_A),
         "NS" => Some(TYPE_NS),
         "CNAME" => Some(TYPE_CNAME),
@@ -99,52 +111,84 @@ pub fn parse_qtype(s: &str) -> Option<u16> {
     }
 }
 
-/// Formats a numeric DNS RR type as its canonical mnemonic (or `TYPE<n>`).
+/// Returns the static canonical mnemonic for known DNS RR types without allocating.
 #[must_use]
-pub fn type_name(t: u16) -> String {
+pub const fn type_name_static(t: u16) -> Option<&'static str> {
     match t {
-        TYPE_A => "A".into(),
-        TYPE_NS => "NS".into(),
-        TYPE_CNAME => "CNAME".into(),
-        TYPE_SOA => "SOA".into(),
-        TYPE_PTR => "PTR".into(),
-        TYPE_HINFO => "HINFO".into(),
-        TYPE_MX => "MX".into(),
-        TYPE_TXT => "TXT".into(),
-        TYPE_RP => "RP".into(),
-        TYPE_AAAA => "AAAA".into(),
-        TYPE_LOC => "LOC".into(),
-        TYPE_SRV => "SRV".into(),
-        TYPE_NAPTR => "NAPTR".into(),
-        TYPE_OPT => "OPT".into(),
-        TYPE_DS => "DS".into(),
-        TYPE_SSHFP => "SSHFP".into(),
-        TYPE_RRSIG => "RRSIG".into(),
-        TYPE_NSEC => "NSEC".into(),
-        TYPE_DNSKEY => "DNSKEY".into(),
-        TYPE_NSEC3 => "NSEC3".into(),
-        TYPE_NSEC3PARAM => "NSEC3PARAM".into(),
-        TYPE_TLSA => "TLSA".into(),
-        TYPE_SMIMEA => "SMIMEA".into(),
-        TYPE_CSYNC => "CSYNC".into(),
-        TYPE_ZONEMD => "ZONEMD".into(),
-        TYPE_SVCB => "SVCB".into(),
-        TYPE_HTTPS => "HTTPS".into(),
-        TYPE_SPF => "SPF".into(),
-        TYPE_TSIG => "TSIG".into(),
-        TYPE_IXFR => "IXFR".into(),
-        TYPE_AXFR => "AXFR".into(),
-        TYPE_ANY => "ANY".into(),
-        TYPE_URI => "URI".into(),
-        TYPE_CAA => "CAA".into(),
-        other => format!("TYPE{other}"),
+        TYPE_A => Some("A"),
+        TYPE_NS => Some("NS"),
+        TYPE_CNAME => Some("CNAME"),
+        TYPE_SOA => Some("SOA"),
+        TYPE_PTR => Some("PTR"),
+        TYPE_HINFO => Some("HINFO"),
+        TYPE_MX => Some("MX"),
+        TYPE_TXT => Some("TXT"),
+        TYPE_RP => Some("RP"),
+        TYPE_AAAA => Some("AAAA"),
+        TYPE_LOC => Some("LOC"),
+        TYPE_SRV => Some("SRV"),
+        TYPE_NAPTR => Some("NAPTR"),
+        TYPE_OPT => Some("OPT"),
+        TYPE_DS => Some("DS"),
+        TYPE_SSHFP => Some("SSHFP"),
+        TYPE_RRSIG => Some("RRSIG"),
+        TYPE_NSEC => Some("NSEC"),
+        TYPE_DNSKEY => Some("DNSKEY"),
+        TYPE_NSEC3 => Some("NSEC3"),
+        TYPE_NSEC3PARAM => Some("NSEC3PARAM"),
+        TYPE_TLSA => Some("TLSA"),
+        TYPE_SMIMEA => Some("SMIMEA"),
+        TYPE_CSYNC => Some("CSYNC"),
+        TYPE_ZONEMD => Some("ZONEMD"),
+        TYPE_SVCB => Some("SVCB"),
+        TYPE_HTTPS => Some("HTTPS"),
+        TYPE_SPF => Some("SPF"),
+        TYPE_TSIG => Some("TSIG"),
+        TYPE_IXFR => Some("IXFR"),
+        TYPE_AXFR => Some("AXFR"),
+        TYPE_ANY => Some("ANY"),
+        TYPE_URI => Some("URI"),
+        TYPE_CAA => Some("CAA"),
+        _ => None,
     }
 }
 
-/// Parses a DNS class mnemonic (or `CLASS<n>`).
+/// Formats a numeric DNS RR type as a zero-allocation `Cow<'static, str>` for known types.
+#[must_use]
+pub fn type_name_cow(t: u16) -> Cow<'static, str> {
+    match type_name_static(t) {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(format!("TYPE{t}")),
+    }
+}
+
+/// Appends a DNS RR type mnemonic (or `TYPE<n>`) directly into `out`.
+pub fn write_type_name(t: u16, out: &mut String) {
+    if let Some(s) = type_name_static(t) {
+        out.push_str(s);
+    } else {
+        let _ = write!(out, "TYPE{t}");
+    }
+}
+
+/// Formats a numeric DNS RR type as its canonical mnemonic (or `TYPE<n>`).
+#[must_use]
+pub fn type_name(t: u16) -> String {
+    type_name_cow(t).into_owned()
+}
+
+/// Parses a DNS class mnemonic (or `CLASS<n>`) with zero heap allocation.
 #[must_use]
 pub fn parse_qclass(s: &str) -> Option<u16> {
-    match s.to_ascii_uppercase().as_str() {
+    if s.len() > 16 || !s.is_ascii() {
+        return None;
+    }
+    let mut upper = [0u8; 16];
+    for (dst, &src) in upper.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    let up = std::str::from_utf8(&upper[..s.len()]).ok()?;
+    match up {
         "IN" => Some(CLASS_IN),
         "CH" | "CHAOS" => Some(CLASS_CH),
         "HS" | "HESIOD" => Some(CLASS_HS),
@@ -155,16 +199,22 @@ pub fn parse_qclass(s: &str) -> Option<u16> {
     }
 }
 
+/// Formats a numeric DNS class as a zero-allocation `Cow<'static, str>` for standard classes.
+#[must_use]
+pub fn class_name_cow(c: u16) -> Cow<'static, str> {
+    match c {
+        CLASS_IN => Cow::Borrowed("IN"),
+        CLASS_CH => Cow::Borrowed("CH"),
+        CLASS_HS => Cow::Borrowed("HS"),
+        CLASS_ANY => Cow::Borrowed("ANY"),
+        other => Cow::Owned(format!("CLASS{other}")),
+    }
+}
+
 /// Formats a numeric DNS class.
 #[must_use]
 pub fn class_name(c: u16) -> String {
-    match c {
-        CLASS_IN => "IN".into(),
-        CLASS_CH => "CH".into(),
-        CLASS_HS => "HS".into(),
-        CLASS_ANY => "ANY".into(),
-        other => format!("CLASS{other}"),
-    }
+    class_name_cow(c).into_owned()
 }
 
 /// Formats a 12-bit extended DNS RCODE.
@@ -396,6 +446,206 @@ fn encode_query_into(buf: &mut [u8], spec: &QuerySpec<'_>) -> Result<usize, Qdig
     Ok(pos)
 }
 
+/// Fast 1-instruction check for the DNS header `TC` (truncated) bit without full packet parsing.
+#[inline]
+#[must_use]
+pub fn header_tc(raw: &[u8]) -> bool {
+    raw.len() >= 12 && (raw[2] & 0x02) != 0
+}
+
+/// Fast zero-allocation check for RFC 5452 reply header (`QR=1`, `id == txid`) and Question 0 match.
+/// Avoids parsing Answer/Authority/Additional sections on the transport hot path.
+#[must_use]
+pub fn validate_reply_header_and_question(
+    raw: &[u8],
+    txid: u16,
+    qname: &str,
+    qtype: u16,
+    qclass: u16,
+    exact_case: bool,
+) -> bool {
+    if raw.len() < 12 {
+        return false;
+    }
+    let id = u16::from_be_bytes([raw[0], raw[1]]);
+    let qr = (raw[2] & 0x80) != 0;
+    let qdcount = u16::from_be_bytes([raw[4], raw[5]]);
+    if id != txid || !qr || qdcount == 0 {
+        return false;
+    }
+
+    // Walk Question 0 wire labels directly against expected `qname` (no heap allocation).
+    let expected = qname.trim_end_matches('.');
+    let exp_bytes = expected.as_bytes();
+    let mut exp_pos = 0usize;
+    let mut cur = 12usize;
+    let mut next_offset: Option<usize> = None;
+    let mut jumps = 0usize;
+    let mut wire_len = 0usize;
+    let mut label_idx = 0usize;
+
+    loop {
+        if cur >= raw.len() {
+            return false;
+        }
+        let len = raw[cur];
+        if len == 0 {
+            if next_offset.is_none() {
+                next_offset = Some(cur + 1);
+            }
+            break;
+        }
+        if (len & 0xc0) == 0xc0 {
+            if cur + 1 >= raw.len() {
+                return false;
+            }
+            let ptr = (usize::from(len & 0x3f) << 8) | usize::from(raw[cur + 1]);
+            if ptr < 12 || ptr >= raw.len() {
+                return false;
+            }
+            if next_offset.is_none() {
+                next_offset = Some(cur + 2);
+            }
+            jumps += 1;
+            if jumps > MAX_POINTER_JUMPS {
+                return false;
+            }
+            cur = ptr;
+        } else if (len & 0xc0) != 0 {
+            return false;
+        } else {
+            let l = usize::from(len);
+            let Some(end) = cur.checked_add(1 + l) else {
+                return false;
+            };
+            if end > raw.len() {
+                return false;
+            }
+            wire_len += 1 + l;
+            if wire_len >= 255 {
+                return false;
+            }
+            let label = &raw[cur + 1..end];
+            // If a wire label requires presentation escaping, fall back to full decoded comparison.
+            if label_needs_escape(label) {
+                let Ok((decoded, after)) = decode_name_bounded(raw, 12, raw.len()) else {
+                    return false;
+                };
+                if after + 4 > raw.len() {
+                    return false;
+                }
+                let qt = u16::from_be_bytes([raw[after], raw[after + 1]]);
+                let qc = u16::from_be_bytes([raw[after + 2], raw[after + 3]]);
+                let norm = decoded.trim_end_matches('.');
+                let name_ok = if exact_case {
+                    norm == expected
+                } else {
+                    norm.eq_ignore_ascii_case(expected)
+                };
+                return qt == qtype && qc == qclass && name_ok;
+            }
+            if label_idx > 0 {
+                if exp_bytes.get(exp_pos) != Some(&b'.') {
+                    return false;
+                }
+                exp_pos += 1;
+            }
+            if exp_pos + l > exp_bytes.len() {
+                return false;
+            }
+            let exp_label = &exp_bytes[exp_pos..exp_pos + l];
+            let matched = if exact_case {
+                label == exp_label
+            } else {
+                label.eq_ignore_ascii_case(exp_label)
+            };
+            if !matched {
+                return false;
+            }
+            exp_pos += l;
+            label_idx += 1;
+            cur = end;
+        }
+    }
+
+    if exp_pos != exp_bytes.len() {
+        return false;
+    }
+    let after = next_offset.unwrap_or(cur);
+    if after + 4 > raw.len() {
+        return false;
+    }
+    let qt = u16::from_be_bytes([raw[after], raw[after + 1]]);
+    let qc = u16::from_be_bytes([raw[after + 2], raw[after + 3]]);
+    qt == qtype && qc == qclass
+}
+
+/// Extracts the 32-bit SOA serial directly from wire RDATA without allocating or formatting names.
+#[must_use]
+pub fn extract_soa_serial_wire(packet: &[u8], rdata_offset: usize, rdlen: usize) -> Option<u32> {
+    let end = rdata_offset.checked_add(rdlen)?;
+    if end > packet.len() {
+        return None;
+    }
+    let next1 = skip_name_bounded(packet, rdata_offset, end)?;
+    let next2 = skip_name_bounded(packet, next1, end)?;
+    if next2.checked_add(20)? > end {
+        return None;
+    }
+    read_u32(packet, next2).ok()
+}
+
+fn skip_name_bounded(packet: &[u8], start: usize, inline_end: usize) -> Option<usize> {
+    let mut cur = start;
+    let mut next_offset = None;
+    let mut jumps = 0usize;
+    let mut wire_len = 0usize;
+    loop {
+        let limit = if next_offset.is_none() {
+            inline_end.min(packet.len())
+        } else {
+            packet.len()
+        };
+        if cur >= limit {
+            return None;
+        }
+        let len = packet[cur];
+        if len == 0 {
+            return Some(next_offset.unwrap_or(cur + 1));
+        }
+        if (len & 0xc0) == 0xc0 {
+            if cur + 1 >= limit {
+                return None;
+            }
+            let ptr = (usize::from(len & 0x3f) << 8) | usize::from(packet[cur + 1]);
+            if ptr < 12 || ptr >= packet.len() {
+                return None;
+            }
+            if next_offset.is_none() {
+                next_offset = Some(cur + 2);
+            }
+            jumps += 1;
+            if jumps > MAX_POINTER_JUMPS {
+                return None;
+            }
+            cur = ptr;
+        } else if (len & 0xc0) != 0 {
+            return None;
+        } else {
+            let l = usize::from(len);
+            let end = cur.checked_add(1 + l)?;
+            if end > limit {
+                return None;
+            }
+            wire_len += 1 + l;
+            if wire_len >= 255 {
+                return None;
+            }
+            cur = end;
+        }
+    }
+}
+
 /// Appends an RFC 8945 TSIG RR to a DNS message buffer and increments `ARCOUNT`.
 /// Returns the computed MAC bytes.
 ///
@@ -416,49 +666,58 @@ pub fn sign_tsig(
     let orig_id = u16::from_be_bytes([msg[0], msg[1]]);
     let arcount = u16::from_be_bytes([msg[10], msg[11]]);
 
-    let mut key_wire = Vec::new();
-    encode_name_vec(&mut key_wire, &key.name.to_ascii_lowercase())?;
-    let mut alg_wire = Vec::new();
-    encode_name_vec(&mut alg_wire, key.alg.canonical_name())?;
+    // Encode key name (lowercase) & algorithm wire names directly onto the stack.
+    let mut key_wire = [0u8; 256];
+    let key_wire_len = encode_name_lower(&mut key_wire, &key.name)?;
+    let mut alg_wire = [0u8; 64];
+    let alg_wire_len = encode_name(&mut alg_wire, 0, key.alg.canonical_name())?;
 
     // TSIG variables per RFC 8945 §4.3.
-    let mut vars = Vec::with_capacity(key_wire.len() + alg_wire.len() + 20 + other_data.len());
-    vars.extend_from_slice(&key_wire);
-    vars.extend_from_slice(&CLASS_ANY.to_be_bytes());
-    vars.extend_from_slice(&0u32.to_be_bytes()); // TTL = 0
-    vars.extend_from_slice(&alg_wire);
     let ts_bytes = time_signed.to_be_bytes();
-    vars.extend_from_slice(&ts_bytes[2..8]); // 48-bit Unix seconds
-    vars.extend_from_slice(&key.fudge.to_be_bytes());
-    vars.extend_from_slice(&error.to_be_bytes());
-    vars.extend_from_slice(&(other_data.len() as u16).to_be_bytes());
-    vars.extend_from_slice(other_data);
+    let mut fixed = [0u8; 16];
+    fixed[0..2].copy_from_slice(&CLASS_ANY.to_be_bytes());
+    fixed[2..6].copy_from_slice(&0u32.to_be_bytes());
+    let mut tail = [0u8; 12];
+    tail[0..6].copy_from_slice(&ts_bytes[2..8]);
+    tail[6..8].copy_from_slice(&key.fudge.to_be_bytes());
+    tail[8..10].copy_from_slice(&error.to_be_bytes());
+    tail[10..12].copy_from_slice(&(other_data.len() as u16).to_be_bytes());
 
-    let mac = key.alg.hmac_parts(&key.secret, &[msg.as_slice(), &vars]);
+    let mac = key.alg.hmac_parts(
+        &key.secret,
+        &[
+            msg.as_slice(),
+            &key_wire[..key_wire_len],
+            &fixed[..6],
+            &alg_wire[..alg_wire_len],
+            &tail,
+            other_data,
+        ],
+    );
 
-    let mut rdata = Vec::with_capacity(alg_wire.len() + 16 + mac.len() + other_data.len());
-    rdata.extend_from_slice(&alg_wire);
-    rdata.extend_from_slice(&ts_bytes[2..8]);
-    rdata.extend_from_slice(&key.fudge.to_be_bytes());
-    rdata.extend_from_slice(&(mac.len() as u16).to_be_bytes());
-    rdata.extend_from_slice(&mac);
-    rdata.extend_from_slice(&orig_id.to_be_bytes());
-    rdata.extend_from_slice(&error.to_be_bytes());
-    rdata.extend_from_slice(&(other_data.len() as u16).to_be_bytes());
-    rdata.extend_from_slice(other_data);
-
-    msg.extend_from_slice(&key_wire);
+    let rdata_len = alg_wire_len + 16 + mac.len() + other_data.len();
+    msg.reserve(key_wire_len + 10 + rdata_len);
+    msg.extend_from_slice(&key_wire[..key_wire_len]);
     msg.extend_from_slice(&TYPE_TSIG.to_be_bytes());
     msg.extend_from_slice(&CLASS_ANY.to_be_bytes());
     msg.extend_from_slice(&0u32.to_be_bytes());
-    msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    msg.extend_from_slice(&rdata);
+    msg.extend_from_slice(&(rdata_len as u16).to_be_bytes());
+    msg.extend_from_slice(&alg_wire[..alg_wire_len]);
+    msg.extend_from_slice(&ts_bytes[2..8]);
+    msg.extend_from_slice(&key.fudge.to_be_bytes());
+    msg.extend_from_slice(&(mac.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&mac);
+    msg.extend_from_slice(&orig_id.to_be_bytes());
+    msg.extend_from_slice(&error.to_be_bytes());
+    msg.extend_from_slice(&(other_data.len() as u16).to_be_bytes());
+    msg.extend_from_slice(other_data);
 
     msg[10..12].copy_from_slice(&arcount.saturating_add(1).to_be_bytes());
     Ok(mac)
 }
 
-/// Verifies an RFC 8945 TSIG-signed DNS response against `key` and prior `prev_mac`.
+/// Verifies an RFC 8945 TSIG-signed DNS response against `key` and prior `prev_mac`
+/// with zero packet-body copying.
 /// Returns `Ok(response_mac)` on success (so callers can chain AXFR/IXFR messages).
 ///
 /// # Errors
@@ -466,6 +725,33 @@ pub fn sign_tsig(
 pub fn verify_tsig(
     pkt: &PacketView<'_>,
     key: &TsigKey,
+    prev_mac: &[u8],
+    now_unix: u64,
+    timers_only: bool,
+) -> Result<Vec<u8>, QdigError> {
+    verify_tsig_inner(pkt, key, None, prev_mac, now_unix, timers_only)
+}
+
+/// Verifies a TSIG-signed response reusing a precomputed [`PreparedHmac`] midstate
+/// (avoids re-hashing HMAC ipad/opad blocks across multi-message AXFR/IXFR transfers).
+///
+/// # Errors
+/// Returns [`QdigError::Protocol`] describing why verification failed.
+pub fn verify_tsig_prepared(
+    pkt: &PacketView<'_>,
+    key: &TsigKey,
+    prepared: &PreparedHmac,
+    prev_mac: &[u8],
+    now_unix: u64,
+    timers_only: bool,
+) -> Result<Vec<u8>, QdigError> {
+    verify_tsig_inner(pkt, key, Some(prepared), prev_mac, now_unix, timers_only)
+}
+
+fn verify_tsig_inner(
+    pkt: &PacketView<'_>,
+    key: &TsigKey,
+    prepared: Option<&PreparedHmac>,
     prev_mac: &[u8],
     now_unix: u64,
     timers_only: bool,
@@ -498,19 +784,19 @@ pub fn verify_tsig(
         return Err(QdigError::Protocol("invalid TSIG record offset".into()));
     }
 
-    // Reconstruct unsigned DNS message before the TSIG RR with ARCOUNT decremented and Original ID restored.
-    let mut unsigned = pkt.raw[..tsig.rr_offset].to_vec();
-    let arcount = u16::from_be_bytes([unsigned[10], unsigned[11]]);
+    // Patch only the 12-byte header on the stack (Original ID + ARCOUNT-1); stream body zero-copy.
+    let mut patched_hdr = [0u8; 12];
+    patched_hdr.copy_from_slice(&pkt.raw[..12]);
+    let arcount = u16::from_be_bytes([patched_hdr[10], patched_hdr[11]]);
     if arcount == 0 {
         return Err(QdigError::Protocol("TSIG response has ARCOUNT=0".into()));
     }
-    unsigned[0..2].copy_from_slice(&tsig.original_id.to_be_bytes());
-    unsigned[10..12].copy_from_slice(&(arcount - 1).to_be_bytes());
+    patched_hdr[0..2].copy_from_slice(&tsig.original_id.to_be_bytes());
+    patched_hdr[10..12].copy_from_slice(&(arcount - 1).to_be_bytes());
+    let body = &pkt.raw[12..tsig.rr_offset];
 
     let prev_mac_len = (prev_mac.len() as u16).to_be_bytes();
     let ts_bytes = tsig.time_signed.to_be_bytes();
-
-    // RFC 8945 §4.3: omit request MAC prefix when verifying a standalone query (prev_mac empty).
     let mac_prefix: &[u8] = if prev_mac.is_empty() {
         &[]
     } else {
@@ -518,34 +804,42 @@ pub fn verify_tsig(
     };
 
     let computed = if timers_only {
-        // Subsequent AXFR/IXFR messages (RFC 8945 §5.3.1): prev_mac + message + time_signed + fudge.
         let mut tbuf = [0u8; 8];
         tbuf[0..6].copy_from_slice(&ts_bytes[2..8]);
         tbuf[6..8].copy_from_slice(&tsig.fudge.to_be_bytes());
-        alg.hmac_parts(
-            &key.secret,
-            &[mac_prefix, prev_mac, unsigned.as_slice(), &tbuf],
-        )
+        let parts: [&[u8]; 5] = [mac_prefix, prev_mac, &patched_hdr, body, &tbuf];
+        match prepared {
+            Some(h) => h.hmac_parts(&parts),
+            None => alg.hmac_parts(&key.secret, &parts),
+        }
     } else {
-        let mut key_wire = Vec::new();
-        encode_name_vec(&mut key_wire, &key.name.to_ascii_lowercase())?;
-        let mut alg_wire = Vec::new();
-        encode_name_vec(&mut alg_wire, alg.canonical_name())?;
-        let mut vars =
-            Vec::with_capacity(key_wire.len() + alg_wire.len() + 20 + tsig.other_data.len());
-        vars.extend_from_slice(&key_wire);
-        vars.extend_from_slice(&CLASS_ANY.to_be_bytes());
-        vars.extend_from_slice(&0u32.to_be_bytes());
-        vars.extend_from_slice(&alg_wire);
-        vars.extend_from_slice(&ts_bytes[2..8]);
-        vars.extend_from_slice(&tsig.fudge.to_be_bytes());
-        vars.extend_from_slice(&tsig.error.to_be_bytes());
-        vars.extend_from_slice(&(tsig.other_data.len() as u16).to_be_bytes());
-        vars.extend_from_slice(&tsig.other_data);
-        alg.hmac_parts(
-            &key.secret,
-            &[mac_prefix, prev_mac, unsigned.as_slice(), &vars],
-        )
+        let mut key_wire = [0u8; 256];
+        let key_wire_len = encode_name_lower(&mut key_wire, &key.name)?;
+        let mut alg_wire = [0u8; 64];
+        let alg_wire_len = encode_name(&mut alg_wire, 0, alg.canonical_name())?;
+        let mut fixed = [0u8; 6];
+        fixed[0..2].copy_from_slice(&CLASS_ANY.to_be_bytes());
+        fixed[2..6].copy_from_slice(&0u32.to_be_bytes());
+        let mut tail = [0u8; 12];
+        tail[0..6].copy_from_slice(&ts_bytes[2..8]);
+        tail[6..8].copy_from_slice(&tsig.fudge.to_be_bytes());
+        tail[8..10].copy_from_slice(&tsig.error.to_be_bytes());
+        tail[10..12].copy_from_slice(&(tsig.other_data.len() as u16).to_be_bytes());
+        let parts: [&[u8]; 9] = [
+            mac_prefix,
+            prev_mac,
+            &patched_hdr,
+            body,
+            &key_wire[..key_wire_len],
+            &fixed,
+            &alg_wire[..alg_wire_len],
+            &tail,
+            &tsig.other_data,
+        ];
+        match prepared {
+            Some(h) => h.hmac_parts(&parts),
+            None => alg.hmac_parts(&key.secret, &parts),
+        }
     };
 
     if !ct_eq(&computed, &tsig.mac) {
@@ -561,11 +855,21 @@ pub fn verify_tsig(
     Ok(tsig.mac.clone())
 }
 
-fn encode_name_vec(out: &mut Vec<u8>, name: &str) -> Result<(), QdigError> {
-    let mut buf = [0u8; 256];
-    let n = encode_name(&mut buf, 0, name)?;
-    out.extend_from_slice(&buf[..n]);
-    Ok(())
+fn encode_name_lower(buf: &mut [u8; 256], name: &str) -> Result<usize, QdigError> {
+    let n = encode_name(buf, 0, name)?;
+    // Lowercase only label payload bytes (never label length bytes, which are <= 63).
+    let mut i = 0usize;
+    while i < n {
+        let len = usize::from(buf[i]);
+        if len == 0 {
+            break;
+        }
+        for b in &mut buf[i + 1..i + 1 + len] {
+            b.make_ascii_lowercase();
+        }
+        i += 1 + len;
+    }
+    Ok(n)
 }
 
 fn mask_tail(bytes: &mut [u8], prefix: u8) {
@@ -797,7 +1101,14 @@ impl<'a> PacketView<'a> {
     /// Formats an RR's RDATA in presentation syntax using `self.raw` for name decompression.
     #[must_use]
     pub fn format_rdata(&self, rr: &RrView<'_>) -> String {
-        format_rdata_at(self.raw, rr.rtype, rr.rdata, Some(rr.rdata_offset))
+        let mut out = String::with_capacity(64);
+        self.format_rdata_into(rr, &mut out);
+        out
+    }
+
+    /// Appends an RR's formatted RDATA directly into `out` without intermediate `String` allocations.
+    pub fn format_rdata_into(&self, rr: &RrView<'_>, out: &mut String) {
+        format_rdata_into(self.raw, rr.rtype, rr.rdata, Some(rr.rdata_offset), out);
     }
 
     /// Checks whether the first question matches `qname` (case-insensitive), `qtype`, and `qclass`.
@@ -941,6 +1252,45 @@ fn parse_tsig(raw: &[u8], rr: &RrView<'_>, rr_offset: usize) -> Result<TsigInfo,
     })
 }
 
+/// Returns true if any byte in a wire DNS label needs presentation escaping
+/// (control/space `<= 0x20`, non-ASCII `>= 0x7f`, `.`, or `\`).
+/// Uses 64-bit SWAR to scan 8 bytes per iteration with zero `unsafe`.
+#[inline]
+fn label_needs_escape(label: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const DOT: u64 = 0x2e2e_2e2e_2e2e_2e2e;
+    const BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    const MIN_PRINT: u64 = 0x2121_2121_2121_2121;
+    const DEL_ADD: u64 = 0x0101_0101_0101_0101;
+
+    let mut i = 0usize;
+    while i + 8 <= label.len() {
+        let mut chunk = [0u8; 8];
+        chunk.copy_from_slice(&label[i..i + 8]);
+        let w = u64::from_le_bytes(chunk);
+        // High bit set (>= 0x80), or == 0x7f (w + 1 sets high bit), or < 0x21 (w - 0x21 borrows):
+        let non_ascii_or_del = (w | w.wrapping_add(DEL_ADD)) & HI;
+        let lt_21 = (w.wrapping_sub(MIN_PRINT)) & (!w) & HI;
+        let xd = w ^ DOT;
+        let eq_dot = (xd.wrapping_sub(LO)) & (!xd) & HI;
+        let xb = w ^ BSLASH;
+        let eq_bs = (xb.wrapping_sub(LO)) & (!xb) & HI;
+        if (non_ascii_or_del | lt_21 | eq_dot | eq_bs) != 0 {
+            return true;
+        }
+        i += 8;
+    }
+    while i < label.len() {
+        let b = label[i];
+        if !(0x21..=0x7e).contains(&b) || b == b'.' || b == b'\\' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Decodes an RFC 1035 domain name with compression pointers, enforcing loop & bounds safety.
 /// Returns `(fqdn_with_trailing_dot, offset_after_name_in_packet)`.
 ///
@@ -956,7 +1306,19 @@ fn decode_name_bounded(
     start: usize,
     inline_end: usize,
 ) -> Result<(String, usize), QdigError> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(32);
+    let next = decode_name_bounded_into(packet, start, inline_end, &mut out)?;
+    Ok((out, next))
+}
+
+/// Appends a decoded domain name directly into `out`, using a SWAR fast-path to bulk-copy clean ASCII labels.
+fn decode_name_bounded_into(
+    packet: &[u8],
+    start: usize,
+    inline_end: usize,
+    out: &mut String,
+) -> Result<usize, QdigError> {
+    let base_len = out.len();
     let mut cur = start;
     let mut next_offset = None;
     let mut jumps = 0usize;
@@ -969,6 +1331,7 @@ fn decode_name_bounded(
             packet.len()
         };
         if cur >= limit {
+            out.truncate(base_len);
             return Err(QdigError::Protocol("DNS name exceeds bounds".into()));
         }
         let len = packet[cur];
@@ -980,10 +1343,12 @@ fn decode_name_bounded(
         }
         if (len & 0xc0) == 0xc0 {
             if cur + 1 >= limit {
+                out.truncate(base_len);
                 return Err(QdigError::Protocol("truncated compression pointer".into()));
             }
             let ptr = ((usize::from(len & 0x3f)) << 8) | usize::from(packet[cur + 1]);
             if ptr < 12 || ptr >= packet.len() {
+                out.truncate(base_len);
                 return Err(QdigError::Protocol(
                     "compression pointer out of bounds".into(),
                 ));
@@ -993,52 +1358,66 @@ fn decode_name_bounded(
             }
             jumps += 1;
             if jumps > MAX_POINTER_JUMPS {
+                out.truncate(base_len);
                 return Err(QdigError::Protocol("compression pointer loop".into()));
             }
             cur = ptr;
         } else if (len & 0xc0) != 0 {
+            out.truncate(base_len);
             return Err(QdigError::Protocol(
                 "invalid DNS label length prefix".into(),
             ));
         } else {
             let l = usize::from(len);
-            let end = cur
-                .checked_add(1 + l)
-                .ok_or_else(|| QdigError::Protocol("DNS label overflow".into()))?;
+            let Some(end) = cur.checked_add(1 + l) else {
+                out.truncate(base_len);
+                return Err(QdigError::Protocol("DNS label overflow".into()));
+            };
             if end > limit {
+                out.truncate(base_len);
                 return Err(QdigError::Protocol("DNS label exceeds bounds".into()));
             }
             wire_len += 1 + l;
             if wire_len >= 255 {
+                out.truncate(base_len);
                 return Err(QdigError::Protocol(
                     "DNS wire name exceeds 255 bytes".into(),
                 ));
             }
-            for &b in &packet[cur + 1..end] {
-                if matches!(b, b'.' | b'\\' | b' ') {
-                    out.push('\\');
-                    out.push(b as char);
-                } else if (0x21..=0x7e).contains(&b) {
-                    out.push(b as char);
-                } else {
-                    let _ = write!(out, "\\{b:03}");
+            let label = &packet[cur + 1..end];
+            if !label_needs_escape(label) {
+                // Fast path: 99.9% of DNS labels are clean ASCII — bulk copy in one slice.
+                if let Ok(s) = std::str::from_utf8(label) {
+                    out.push_str(s);
+                }
+            } else {
+                for &b in label {
+                    if matches!(b, b'.' | b'\\' | b' ') {
+                        out.push('\\');
+                        out.push(b as char);
+                    } else if (0x21..=0x7e).contains(&b) {
+                        out.push(b as char);
+                    } else {
+                        let _ = write!(out, "\\{b:03}");
+                    }
                 }
             }
             out.push('.');
-            if out.len() > 1024 {
+            if out.len() - base_len > 1024 {
+                out.truncate(base_len);
                 return Err(QdigError::Protocol("decoded DNS name too long".into()));
             }
             cur = end;
         }
     }
 
-    if out.is_empty() {
+    if out.len() == base_len {
         out.push('.');
     }
-    Ok((out, next_offset.unwrap_or(cur)))
+    Ok(next_offset.unwrap_or(cur))
 }
 
-/// Formats RDATA in BIND9-compatible presentation syntax, falling back to RFC 3597 `\#`.
+/// Formats RDATA in RFC 1035 / RFC 3597 master-file presentation syntax, falling back to `\#`.
 #[must_use]
 pub fn format_rdata(packet: &[u8], rtype: u16, rdata: &[u8]) -> String {
     let base = rdata.as_ptr() as usize;
@@ -1048,101 +1427,109 @@ pub fn format_rdata(packet: &[u8], rtype: u16, rdata: &[u8]) -> String {
     } else {
         None
     };
-    format_rdata_at(packet, rtype, rdata, off)
+    let mut out = String::with_capacity(64);
+    format_rdata_into(packet, rtype, rdata, off, &mut out);
+    out
 }
 
-fn format_rdata_at(packet: &[u8], rtype: u16, rdata: &[u8], rdata_off: Option<usize>) -> String {
-    match rtype {
+/// Appends formatted presentation RDATA directly into `out` (zero intermediate `String`s on common RRs).
+pub fn format_rdata_into(
+    packet: &[u8],
+    rtype: u16,
+    rdata: &[u8],
+    rdata_off: Option<usize>,
+    out: &mut String,
+) {
+    let start_len = out.len();
+    let ok = match rtype {
         TYPE_A if rdata.len() == 4 => {
-            Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string()
+            let _ = write!(out, "{}.{}.{}.{}", rdata[0], rdata[1], rdata[2], rdata[3]);
+            true
         }
         TYPE_AAAA if rdata.len() == 16 => {
             let mut oct = [0u8; 16];
             oct.copy_from_slice(rdata);
-            Ipv6Addr::from(oct).to_string()
+            let _ = write!(out, "{}", Ipv6Addr::from(oct));
+            true
         }
-        TYPE_NS | TYPE_CNAME | TYPE_PTR => decode_name_in_rdata(packet, rdata, rdata_off, 0),
+        TYPE_NS | TYPE_CNAME | TYPE_PTR => {
+            decode_name_in_rdata_into(packet, rdata, rdata_off, 0, out);
+            true
+        }
         TYPE_MX if rdata.len() >= 3 => {
             let pref = u16::from_be_bytes([rdata[0], rdata[1]]);
-            let exch = decode_name_in_rdata(packet, rdata, rdata_off, 2);
-            format!("{pref} {exch}")
+            let _ = write!(out, "{pref} ");
+            decode_name_in_rdata_into(packet, rdata, rdata_off, 2, out);
+            true
         }
-        TYPE_SOA => format_soa(packet, rdata, rdata_off).unwrap_or_else(|| format_generic(rdata)),
-        TYPE_TXT | TYPE_SPF => format_txt(rdata),
-        TYPE_HINFO => format_hinfo(rdata).unwrap_or_else(|| format_generic(rdata)),
+        TYPE_SOA => format_soa_into(packet, rdata, rdata_off, out),
+        TYPE_TXT | TYPE_SPF => format_txt_into(rdata, out),
+        TYPE_HINFO => format_hinfo_into(rdata, out),
         TYPE_SRV if rdata.len() >= 7 => {
             let prio = u16::from_be_bytes([rdata[0], rdata[1]]);
             let weight = u16::from_be_bytes([rdata[2], rdata[3]]);
             let port = u16::from_be_bytes([rdata[4], rdata[5]]);
-            let target = decode_name_in_rdata(packet, rdata, rdata_off, 6);
-            format!("{prio} {weight} {port} {target}")
+            let _ = write!(out, "{prio} {weight} {port} ");
+            decode_name_in_rdata_into(packet, rdata, rdata_off, 6, out);
+            true
         }
-        TYPE_NAPTR => {
-            format_naptr(packet, rdata, rdata_off).unwrap_or_else(|| format_generic(rdata))
-        }
+        TYPE_NAPTR => format_naptr_into(packet, rdata, rdata_off, out),
         TYPE_DS if rdata.len() >= 5 => {
             let key_tag = u16::from_be_bytes([rdata[0], rdata[1]]);
-            let alg = rdata[2];
-            let dtype = rdata[3];
-            format!("{key_tag} {alg} {dtype} {}", hex_upper(&rdata[4..]))
+            let _ = write!(out, "{key_tag} {} {} ", rdata[2], rdata[3]);
+            hex_upper_into(&rdata[4..], out);
+            true
         }
         TYPE_SSHFP if rdata.len() >= 3 => {
-            format!("{} {} {}", rdata[0], rdata[1], hex_upper(&rdata[2..]))
+            let _ = write!(out, "{} {} ", rdata[0], rdata[1]);
+            hex_upper_into(&rdata[2..], out);
+            true
         }
         TYPE_DNSKEY if rdata.len() >= 4 => {
             let flags = u16::from_be_bytes([rdata[0], rdata[1]]);
-            format!(
-                "{flags} {} {} {}",
-                rdata[2],
-                rdata[3],
-                base64_encode(&rdata[4..])
-            )
+            let _ = write!(out, "{flags} {} {} ", rdata[2], rdata[3]);
+            base64_encode_into(&rdata[4..], out);
+            true
         }
-        TYPE_RRSIG => {
-            format_rrsig(packet, rdata, rdata_off).unwrap_or_else(|| format_generic(rdata))
-        }
-        TYPE_NSEC => format_nsec(packet, rdata, rdata_off).unwrap_or_else(|| format_generic(rdata)),
-        TYPE_NSEC3 => format_nsec3(rdata).unwrap_or_else(|| format_generic(rdata)),
+        TYPE_RRSIG => format_rrsig_into(packet, rdata, rdata_off, out),
+        TYPE_NSEC => format_nsec_into(packet, rdata, rdata_off, out),
+        TYPE_NSEC3 => format_nsec3_into(rdata, out),
         TYPE_NSEC3PARAM if rdata.len() >= 5 => {
             let iters = u16::from_be_bytes([rdata[2], rdata[3]]);
             let salt_len = usize::from(rdata[4]);
             if 5 + salt_len <= rdata.len() {
-                let salt = if salt_len == 0 {
-                    "-".to_string()
+                let _ = write!(out, "{} {} {iters} ", rdata[0], rdata[1]);
+                if salt_len == 0 {
+                    out.push('-');
                 } else {
-                    hex_upper(&rdata[5..5 + salt_len])
-                };
-                format!("{} {} {iters} {salt}", rdata[0], rdata[1])
+                    hex_upper_into(&rdata[5..5 + salt_len], out);
+                }
+                true
             } else {
-                format_generic(rdata)
+                false
             }
         }
         TYPE_TLSA | TYPE_SMIMEA if rdata.len() >= 4 => {
-            format!(
-                "{} {} {} {}",
-                rdata[0],
-                rdata[1],
-                rdata[2],
-                hex_upper(&rdata[3..])
-            )
+            let _ = write!(out, "{} {} {} ", rdata[0], rdata[1], rdata[2]);
+            hex_upper_into(&rdata[3..], out);
+            true
         }
-        TYPE_RP => format_rp(packet, rdata, rdata_off).unwrap_or_else(|| format_generic(rdata)),
-        TYPE_LOC => format_loc(rdata).unwrap_or_else(|| format_generic(rdata)),
-        TYPE_CSYNC => format_csync(rdata).unwrap_or_else(|| format_generic(rdata)),
+        TYPE_RP => format_rp_into(packet, rdata, rdata_off, out),
+        TYPE_LOC => format_loc_into(rdata, out),
+        TYPE_CSYNC => format_csync_into(rdata, out),
         TYPE_ZONEMD if rdata.len() >= 7 => {
             let serial = u32::from_be_bytes([rdata[0], rdata[1], rdata[2], rdata[3]]);
-            format!(
-                "{serial} {} {} {}",
-                rdata[4],
-                rdata[5],
-                hex_upper(&rdata[6..])
-            )
+            let _ = write!(out, "{serial} {} {} ", rdata[4], rdata[5]);
+            hex_upper_into(&rdata[6..], out);
+            true
         }
         TYPE_URI if rdata.len() >= 5 => {
             let prio = u16::from_be_bytes([rdata[0], rdata[1]]);
             let weight = u16::from_be_bytes([rdata[2], rdata[3]]);
-            let target = escape_txt_bytes(&rdata[4..]);
-            format!("{prio} {weight} \"{target}\"")
+            let _ = write!(out, "{prio} {weight} \"");
+            escape_txt_bytes_into(&rdata[4..], out);
+            out.push('"');
+            true
         }
         TYPE_CAA if rdata.len() >= 2 => {
             let flags = rdata[0];
@@ -1154,185 +1541,294 @@ fn format_rdata_at(packet: &[u8], rtype: u16, rdata: &[u8], rdata_off: Option<us
                     .all(|b| b.is_ascii_alphanumeric())
             {
                 let tag = std::str::from_utf8(&rdata[2..2 + tag_len]).unwrap_or("");
-                let val = escape_txt_bytes(&rdata[2 + tag_len..]);
-                format!("{flags} {tag} \"{val}\"")
+                let _ = write!(out, "{flags} {tag} \"");
+                escape_txt_bytes_into(&rdata[2 + tag_len..], out);
+                out.push('"');
+                true
             } else {
-                format_generic(rdata)
+                false
             }
         }
-        TYPE_SVCB | TYPE_HTTPS => {
-            format_svcb(packet, rdata, rdata_off).unwrap_or_else(|| format_generic(rdata))
-        }
-        _ => format_generic(rdata),
+        TYPE_SVCB | TYPE_HTTPS => format_svcb_into(packet, rdata, rdata_off, out),
+        _ => false,
+    };
+    if !ok {
+        out.truncate(start_len);
+        format_generic_into(rdata, out);
     }
 }
 
-fn decode_name_in_rdata(
+fn decode_name_in_rdata_into(
     packet: &[u8],
     rdata: &[u8],
     rdata_off: Option<usize>,
     rel: usize,
-) -> String {
+    out: &mut String,
+) {
     if let Some(off) = rdata_off {
         let start = off.saturating_add(rel);
         let end = off.saturating_add(rdata.len());
-        if end <= packet.len() && start <= end {
-            if let Ok((name, _)) = decode_name_bounded(packet, start, end) {
-                return name;
-            }
+        if end <= packet.len()
+            && start <= end
+            && decode_name_bounded_into(packet, start, end, out).is_ok()
+        {
+            return;
         }
     }
-    rdata
-        .get(rel..)
-        .and_then(|s| decode_name_bounded(s, 0, s.len()).ok())
-        .map_or_else(|| format_generic(rdata), |(n, _)| n)
+    if let Some(s) = rdata.get(rel..) {
+        if decode_name_bounded_into(s, 0, s.len(), out).is_ok() {
+            return;
+        }
+    }
+    format_generic_into(rdata, out);
 }
 
-fn format_soa(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>) -> Option<String> {
-    let off0 = rdata_off?;
-    let rdata_end = off0.checked_add(rdata.len())?;
+fn format_soa_into(
+    packet: &[u8],
+    rdata: &[u8],
+    rdata_off: Option<usize>,
+    out: &mut String,
+) -> bool {
+    let Some(off0) = rdata_off else { return false };
+    let Some(rdata_end) = off0.checked_add(rdata.len()) else {
+        return false;
+    };
     if rdata_end > packet.len() {
-        return None;
+        return false;
     }
-    let (mname, next1) = decode_name_bounded(packet, off0, rdata_end).ok()?;
-    let (rname, next2) = decode_name_bounded(packet, next1, rdata_end).ok()?;
-    if next2.checked_add(20)? > rdata_end {
-        return None;
+    let Ok(next1) = decode_name_bounded_into(packet, off0, rdata_end, out) else {
+        return false;
+    };
+    out.push(' ');
+    let Ok(next2) = decode_name_bounded_into(packet, next1, rdata_end, out) else {
+        return false;
+    };
+    let Some(tail_end) = next2.checked_add(20) else {
+        return false;
+    };
+    if tail_end > rdata_end {
+        return false;
     }
-    let serial = read_u32(packet, next2).ok()?;
-    let refresh = read_u32(packet, next2 + 4).ok()?;
-    let retry = read_u32(packet, next2 + 8).ok()?;
-    let expire = read_u32(packet, next2 + 12).ok()?;
-    let minimum = read_u32(packet, next2 + 16).ok()?;
-    Some(format!(
-        "{mname} {rname} {serial} {refresh} {retry} {expire} {minimum}"
-    ))
+    let (Ok(serial), Ok(refresh), Ok(retry), Ok(expire), Ok(minimum)) = (
+        read_u32(packet, next2),
+        read_u32(packet, next2 + 4),
+        read_u32(packet, next2 + 8),
+        read_u32(packet, next2 + 12),
+        read_u32(packet, next2 + 16),
+    ) else {
+        return false;
+    };
+    let _ = write!(out, " {serial} {refresh} {retry} {expire} {minimum}");
+    true
 }
 
-fn format_txt(rdata: &[u8]) -> String {
-    let mut parts = Vec::new();
+fn format_txt_into(rdata: &[u8], out: &mut String) -> bool {
+    if rdata.is_empty() {
+        out.push_str("\"\"");
+        return true;
+    }
     let mut pos = 0usize;
+    let mut first = true;
     while pos < rdata.len() {
         let len = usize::from(rdata[pos]);
         pos += 1;
         if pos + len > rdata.len() {
-            return format_generic(rdata);
+            return false;
         }
-        parts.push(format!("\"{}\"", escape_txt_bytes(&rdata[pos..pos + len])));
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push('"');
+        escape_txt_bytes_into(&rdata[pos..pos + len], out);
+        out.push('"');
         pos += len;
     }
-    if parts.is_empty() {
-        "\"\"".into()
-    } else {
-        parts.join(" ")
-    }
+    true
 }
 
-fn escape_txt_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        match b {
+/// Scans `bytes[start..]` for the first byte requiring DNS TXT escaping (`< 0x20`, `>= 0x7f`, `"` or `\`)
+/// using 64-bit SWAR (8 bytes/iter, zero `unsafe`).
+#[inline]
+fn find_txt_escape_swar(bytes: &[u8], start: usize) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    const SPACE: u64 = 0x2020_2020_2020_2020;
+
+    let mut i = start;
+    while i + 8 <= bytes.len() {
+        let mut chunk = [0u8; 8];
+        chunk.copy_from_slice(&bytes[i..i + 8]);
+        let w = u64::from_le_bytes(chunk);
+        let non_ascii_or_del = (w | w.wrapping_add(LO)) & HI;
+        let lt_20 = (w.wrapping_sub(SPACE)) & (!w) & HI;
+        let xq = w ^ QUOTE;
+        let eq_q = (xq.wrapping_sub(LO)) & (!xq) & HI;
+        let xb = w ^ BSLASH;
+        let eq_b = (xb.wrapping_sub(LO)) & (!xb) & HI;
+        let hit = non_ascii_or_del | lt_20 | eq_q | eq_b;
+        if hit != 0 {
+            return i + (hit.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn escape_txt_bytes_into(bytes: &[u8], out: &mut String) {
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let hit = find_txt_escape_swar(bytes, start);
+        if hit > start {
+            if let Ok(s) = std::str::from_utf8(&bytes[start..hit]) {
+                out.push_str(s);
+            }
+        }
+        if hit >= bytes.len() {
+            break;
+        }
+        match bytes[hit] {
             b'"' => out.push_str("\\\""),
             b'\\' => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(b as char),
             other => {
                 let _ = write!(out, "\\{other:03}");
             }
         }
+        start = hit + 1;
     }
-    out
 }
 
-fn format_hinfo(rdata: &[u8]) -> Option<String> {
-    let l1 = usize::from(*rdata.first()?);
-    let end1 = 1 + l1;
-    let l2 = usize::from(*rdata.get(end1)?);
-    let end2 = end1 + 1 + l2;
+fn format_hinfo_into(rdata: &[u8], out: &mut String) -> bool {
+    let Some(&l1) = rdata.first() else {
+        return false;
+    };
+    let end1 = 1 + usize::from(l1);
+    let Some(&l2) = rdata.get(end1) else {
+        return false;
+    };
+    let end2 = end1 + 1 + usize::from(l2);
     if end2 > rdata.len() {
-        return None;
+        return false;
     }
-    Some(format!(
-        "\"{}\" \"{}\"",
-        escape_txt_bytes(&rdata[1..end1]),
-        escape_txt_bytes(&rdata[end1 + 1..end2])
-    ))
+    out.push('"');
+    escape_txt_bytes_into(&rdata[1..end1], out);
+    out.push_str("\" \"");
+    escape_txt_bytes_into(&rdata[end1 + 1..end2], out);
+    out.push('"');
+    true
 }
 
-fn format_naptr(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>) -> Option<String> {
+fn format_naptr_into(
+    packet: &[u8],
+    rdata: &[u8],
+    rdata_off: Option<usize>,
+    out: &mut String,
+) -> bool {
     if rdata.len() < 4 {
-        return None;
+        return false;
     }
     let order = u16::from_be_bytes([rdata[0], rdata[1]]);
     let pref = u16::from_be_bytes([rdata[2], rdata[3]]);
+    let _ = write!(out, "{order} {pref}");
     let mut pos = 4usize;
-    let mut strs = Vec::with_capacity(3);
     for _ in 0..3 {
-        let len = usize::from(*rdata.get(pos)?);
+        let Some(&l) = rdata.get(pos) else {
+            return false;
+        };
+        let len = usize::from(l);
         pos += 1;
         if pos + len > rdata.len() {
-            return None;
+            return false;
         }
-        strs.push(escape_txt_bytes(&rdata[pos..pos + len]));
+        out.push_str(" \"");
+        escape_txt_bytes_into(&rdata[pos..pos + len], out);
+        out.push('"');
         pos += len;
     }
-    let repl = decode_name_in_rdata(packet, rdata, rdata_off, pos);
-    Some(format!(
-        "{order} {pref} \"{}\" \"{}\" \"{}\" {repl}",
-        strs[0], strs[1], strs[2]
-    ))
+    out.push(' ');
+    decode_name_in_rdata_into(packet, rdata, rdata_off, pos, out);
+    true
 }
 
-fn format_rrsig(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>) -> Option<String> {
+fn format_rrsig_into(
+    packet: &[u8],
+    rdata: &[u8],
+    rdata_off: Option<usize>,
+    out: &mut String,
+) -> bool {
     if rdata.len() < 19 {
-        return None;
+        return false;
     }
     let type_cov = u16::from_be_bytes([rdata[0], rdata[1]]);
     let alg = rdata[2];
     let labels = rdata[3];
-    let orig_ttl = read_u32(rdata, 4).ok()?;
-    let sig_exp = read_u32(rdata, 8).ok()?;
-    let sig_inc = read_u32(rdata, 12).ok()?;
+    let (Ok(orig_ttl), Ok(sig_exp), Ok(sig_inc)) =
+        (read_u32(rdata, 4), read_u32(rdata, 8), read_u32(rdata, 12))
+    else {
+        return false;
+    };
     let key_tag = u16::from_be_bytes([rdata[16], rdata[17]]);
-    let base = rdata_off?;
-    let off = base.checked_add(18)?;
-    let sig_end = base.checked_add(rdata.len())?;
+    let Some(base) = rdata_off else { return false };
+    let Some(off) = base.checked_add(18) else {
+        return false;
+    };
+    let Some(sig_end) = base.checked_add(rdata.len()) else {
+        return false;
+    };
     if sig_end > packet.len() {
-        return None;
+        return false;
     }
-    let (signer, sig_off) = decode_name_bounded(packet, off, sig_end).ok()?;
+    write_type_name(type_cov, out);
+    let _ = write!(out, " {alg} {labels} {orig_ttl} ");
+    format_dnssec_timestamp_into(sig_exp, out);
+    out.push(' ');
+    format_dnssec_timestamp_into(sig_inc, out);
+    let _ = write!(out, " {key_tag} ");
+    let Ok(sig_off) = decode_name_bounded_into(packet, off, sig_end, out) else {
+        return false;
+    };
     if sig_off > sig_end {
-        return None;
+        return false;
     }
-    Some(format!(
-        "{} {alg} {labels} {orig_ttl} {} {} {key_tag} {signer} {}",
-        type_name(type_cov),
-        format_dnssec_timestamp(sig_exp),
-        format_dnssec_timestamp(sig_inc),
-        base64_encode(&packet[sig_off..sig_end])
-    ))
+    out.push(' ');
+    base64_encode_into(&packet[sig_off..sig_end], out);
+    true
 }
 
-fn format_nsec(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>) -> Option<String> {
-    let off = rdata_off?;
-    let end = off.checked_add(rdata.len())?;
+fn format_nsec_into(
+    packet: &[u8],
+    rdata: &[u8],
+    rdata_off: Option<usize>,
+    out: &mut String,
+) -> bool {
+    let Some(off) = rdata_off else { return false };
+    let Some(end) = off.checked_add(rdata.len()) else {
+        return false;
+    };
     if end > packet.len() {
-        return None;
+        return false;
     }
-    let (next_domain, bm_off) = decode_name_bounded(packet, off, end).ok()?;
+    let Ok(bm_off) = decode_name_bounded_into(packet, off, end, out) else {
+        return false;
+    };
     if bm_off > end {
-        return None;
+        return false;
     }
-    let types = decode_type_bitmap(&packet[bm_off..end])?;
-    if types.is_empty() {
-        Some(next_domain)
-    } else {
-        Some(format!("{next_domain} {}", types.join(" ")))
-    }
+    decode_type_bitmap_into(&packet[bm_off..end], out)
 }
 
-fn format_nsec3(rdata: &[u8]) -> Option<String> {
+fn format_nsec3_into(rdata: &[u8], out: &mut String) -> bool {
     if rdata.len() < 6 {
-        return None;
+        return false;
     }
     let hash_alg = rdata[0];
     let flags = rdata[1];
@@ -1340,58 +1836,54 @@ fn format_nsec3(rdata: &[u8]) -> Option<String> {
     let salt_len = usize::from(rdata[4]);
     let mut pos = 5 + salt_len;
     if pos >= rdata.len() {
-        return None;
+        return false;
     }
-    let salt = if salt_len == 0 {
-        "-".to_string()
+    let _ = write!(out, "{hash_alg} {flags} {iters} ");
+    if salt_len == 0 {
+        out.push('-');
     } else {
-        hex_upper(&rdata[5..pos])
-    };
+        hex_upper_into(&rdata[5..pos], out);
+    }
     let hash_len = usize::from(rdata[pos]);
     pos += 1;
     if pos + hash_len > rdata.len() {
-        return None;
+        return false;
     }
-    let next_hash = base32hex_encode(&rdata[pos..pos + hash_len]);
+    out.push(' ');
+    base32hex_encode_into(&rdata[pos..pos + hash_len], out);
     pos += hash_len;
-    let types = decode_type_bitmap(&rdata[pos..])?;
-    if types.is_empty() {
-        Some(format!("{hash_alg} {flags} {iters} {salt} {next_hash}"))
-    } else {
-        Some(format!(
-            "{hash_alg} {flags} {iters} {salt} {next_hash} {}",
-            types.join(" ")
-        ))
-    }
+    decode_type_bitmap_into(&rdata[pos..], out)
 }
 
-fn decode_type_bitmap(mut bytes: &[u8]) -> Option<Vec<String>> {
-    let mut types = Vec::new();
+/// Decodes RFC 4034 §4.1.2 type bitmaps directly into `out` (leading space per type),
+/// skipping zero bytes and using `leading_zeros()` (`LZCNT`/`CLZ`) to jump strictly across set bits.
+fn decode_type_bitmap_into(mut bytes: &[u8], out: &mut String) -> bool {
     while !bytes.is_empty() {
         if bytes.len() < 2 {
-            return None;
+            return false;
         }
-        let window = u16::from(bytes[0]);
+        let window = u16::from(bytes[0]) << 8;
         let len = usize::from(bytes[1]);
         bytes = &bytes[2..];
         if len == 0 || len > 32 || len > bytes.len() {
-            return None;
+            return false;
         }
         for (i, &byte) in bytes[..len].iter().enumerate() {
-            for bit in 0..8 {
-                if (byte & (0x80 >> bit)) != 0 {
-                    let rtype = (window << 8) | ((i as u16) * 8 + bit);
-                    types.push(type_name(rtype));
-                }
+            let mut rem = byte;
+            let base = window | ((i as u16) * 8);
+            while rem != 0 {
+                let bit = rem.leading_zeros() as u16;
+                rem &= !(0x80u8 >> bit);
+                out.push(' ');
+                write_type_name(base | bit, out);
             }
         }
         bytes = &bytes[len..];
     }
-    Some(types)
+    true
 }
 
-fn escape_alpn_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+fn escape_alpn_bytes_into(bytes: &[u8], out: &mut String) {
     for &b in bytes {
         match b {
             b',' => out.push_str("\\,"),
@@ -1403,140 +1895,165 @@ fn escape_alpn_bytes(bytes: &[u8]) -> String {
             }
         }
     }
-    out
 }
 
-fn svcb_param_name(key: u16) -> String {
+fn write_svcb_param_name(key: u16, out: &mut String) {
     match key {
-        0 => "mandatory".into(),
-        1 => "alpn".into(),
-        2 => "no-default-alpn".into(),
-        3 => "port".into(),
-        4 => "ipv4hint".into(),
-        5 => "ech".into(),
-        6 => "ipv6hint".into(),
-        other => format!("key{other}"),
+        0 => out.push_str("mandatory"),
+        1 => out.push_str("alpn"),
+        2 => out.push_str("no-default-alpn"),
+        3 => out.push_str("port"),
+        4 => out.push_str("ipv4hint"),
+        5 => out.push_str("ech"),
+        6 => out.push_str("ipv6hint"),
+        other => {
+            let _ = write!(out, "key{other}");
+        }
     }
 }
 
-fn format_svcb(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>) -> Option<String> {
+fn format_svcb_into(
+    packet: &[u8],
+    rdata: &[u8],
+    rdata_off: Option<usize>,
+    out: &mut String,
+) -> bool {
     if rdata.len() < 3 {
-        return None;
+        return false;
     }
     let prio = u16::from_be_bytes([rdata[0], rdata[1]]);
-    let base = rdata_off?;
-    let target_off = base.checked_add(2)?;
-    let end = base.checked_add(rdata.len())?;
+    let Some(base) = rdata_off else { return false };
+    let Some(target_off) = base.checked_add(2) else {
+        return false;
+    };
+    let Some(end) = base.checked_add(rdata.len()) else {
+        return false;
+    };
     if end > packet.len() {
-        return None;
+        return false;
     }
-    let (target, params_off) = decode_name_bounded(packet, target_off, end).ok()?;
+    let _ = write!(out, "{prio} ");
+    let Ok(params_off) = decode_name_bounded_into(packet, target_off, end, out) else {
+        return false;
+    };
     if params_off > end {
-        return None;
+        return false;
     }
-    let mut out = format!("{prio} {target}");
     let mut p = &packet[params_off..end];
     while !p.is_empty() {
         if p.len() < 4 {
-            return None;
+            return false;
         }
         let key = u16::from_be_bytes([p[0], p[1]]);
         let len = usize::from(u16::from_be_bytes([p[2], p[3]]));
         p = &p[4..];
         if len > p.len() {
-            return None;
+            return false;
         }
         let val = &p[..len];
         p = &p[len..];
         match key {
-            0 if !val.is_empty() && val.len() % 2 == 0 => {
-                let keys: Vec<String> = val
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| svcb_param_name(u16::from_be_bytes(*c)))
-                    .collect();
-                let _ = write!(out, " mandatory={}", keys.join(","));
-            }
-            0 => return None,
-            1 => {
-                // alpn (RFC 9460 §7.1.1 comma/backslash escaping)
-                if val.is_empty() {
-                    return None;
+            0 if !val.is_empty() && val.len().is_multiple_of(2) => {
+                out.push_str(" mandatory=");
+                for (i, c) in val.as_chunks::<2>().0.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_svcb_param_name(u16::from_be_bytes(*c), out);
                 }
-                let mut protos = Vec::new();
+            }
+            0 => return false,
+            1 => {
+                if val.is_empty() {
+                    return false;
+                }
+                out.push_str(" alpn=\"");
                 let mut ap = val;
+                let mut first = true;
                 while let Some(&l) = ap.first() {
                     let lu = usize::from(l);
                     if lu == 0 || 1 + lu > ap.len() {
-                        return None;
+                        return false;
                     }
-                    protos.push(escape_alpn_bytes(&ap[1..1 + lu]));
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    escape_alpn_bytes_into(&ap[1..1 + lu], out);
                     ap = &ap[1 + lu..];
                 }
-                let _ = write!(out, " alpn=\"{}\"", protos.join(","));
+                out.push('"');
             }
             2 if val.is_empty() => out.push_str(" no-default-alpn"),
-            2 => return None,
+            2 => return false,
             3 if val.len() == 2 => {
                 let port = u16::from_be_bytes([val[0], val[1]]);
                 let _ = write!(out, " port={port}");
             }
-            3 => return None,
-            4 if !val.is_empty() && val.len() % 4 == 0 => {
-                let ips: Vec<String> = val
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3]).to_string())
-                    .collect();
-                let _ = write!(out, " ipv4hint={}", ips.join(","));
+            3 => return false,
+            4 if !val.is_empty() && val.len().is_multiple_of(4) => {
+                out.push_str(" ipv4hint=");
+                for (i, c) in val.as_chunks::<4>().0.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{}.{}.{}.{}", c[0], c[1], c[2], c[3]);
+                }
             }
-            4 => return None,
+            4 => return false,
             5 => {
-                let _ = write!(out, " ech={}", base64_encode(val));
+                out.push_str(" ech=");
+                base64_encode_into(val, out);
             }
-            6 if !val.is_empty() && val.len() % 16 == 0 => {
-                let ips: Vec<String> = val
-                    .as_chunks::<16>()
-                    .0
-                    .iter()
-                    .map(|c| Ipv6Addr::from(*c).to_string())
-                    .collect();
-                let _ = write!(out, " ipv6hint={}", ips.join(","));
+            6 if !val.is_empty() && val.len().is_multiple_of(16) => {
+                out.push_str(" ipv6hint=");
+                for (i, c) in val.as_chunks::<16>().0.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{}", Ipv6Addr::from(*c));
+                }
             }
-            6 => return None,
+            6 => return false,
             other => {
-                let _ = write!(out, " key{other}={}", hex_lower(val));
+                let _ = write!(out, " key{other}=");
+                hex_lower_into(val, out);
             }
         }
     }
-    Some(out)
+    true
 }
 
-fn format_rp(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>) -> Option<String> {
-    let off0 = rdata_off?;
-    let end = off0.checked_add(rdata.len())?;
+fn format_rp_into(packet: &[u8], rdata: &[u8], rdata_off: Option<usize>, out: &mut String) -> bool {
+    let Some(off0) = rdata_off else { return false };
+    let Some(end) = off0.checked_add(rdata.len()) else {
+        return false;
+    };
     if end > packet.len() {
-        return None;
+        return false;
     }
-    let (mbox, next) = decode_name_bounded(packet, off0, end).ok()?;
-    let (txt, _) = decode_name_bounded(packet, next, end).ok()?;
-    Some(format!("{mbox} {txt}"))
+    let Ok(next) = decode_name_bounded_into(packet, off0, end, out) else {
+        return false;
+    };
+    out.push(' ');
+    decode_name_bounded_into(packet, next, end, out).is_ok()
 }
 
-fn format_loc_precision(byte: u8) -> Option<String> {
+fn format_loc_precision_into(byte: u8, out: &mut String) -> bool {
     let mant = u64::from(byte >> 4);
     let exp = u32::from(byte & 0x0f);
     if mant > 9 || exp > 9 {
-        return None;
+        return false;
     }
-    let cm = mant.checked_mul(10u64.pow(exp))?;
+    let Some(cm) = mant.checked_mul(10u64.pow(exp)) else {
+        return false;
+    };
     let meters = (cm as f64) / 100.0;
-    Some(format!("{meters:.2}m"))
+    let _ = write!(out, "{meters:.2}m");
+    true
 }
 
-fn format_loc_coord(raw: u32, pos_hemi: char, neg_hemi: char) -> String {
+fn format_loc_coord_into(raw: u32, pos_hemi: char, neg_hemi: char, out: &mut String) {
     const EQUATOR: u32 = 1u32 << 31;
     let (hemi, diff) = if raw >= EQUATOR {
         (pos_hemi, u64::from(raw - EQUATOR))
@@ -1549,46 +2066,51 @@ fn format_loc_coord(raw: u32, pos_hemi: char, neg_hemi: char) -> String {
     let rem2 = rem1 % 60_000;
     let sec = rem2 / 1000;
     let ms = rem2 % 1000;
-    format!("{deg} {min} {sec}.{ms:03} {hemi}")
+    let _ = write!(out, "{deg} {min} {sec}.{ms:03} {hemi}");
 }
 
-fn format_loc(rdata: &[u8]) -> Option<String> {
+fn format_loc_into(rdata: &[u8], out: &mut String) -> bool {
     if rdata.len() != 16 || rdata[0] != 0 {
-        return None;
+        return false;
     }
-    let size = format_loc_precision(rdata[1])?;
-    let hp = format_loc_precision(rdata[2])?;
-    let vp = format_loc_precision(rdata[3])?;
-    let lat = read_u32(rdata, 4).ok()?;
-    let lon = read_u32(rdata, 8).ok()?;
-    let alt_raw = read_u32(rdata, 12).ok()?;
+    let (Ok(lat), Ok(lon), Ok(alt_raw)) =
+        (read_u32(rdata, 4), read_u32(rdata, 8), read_u32(rdata, 12))
+    else {
+        return false;
+    };
+    format_loc_coord_into(lat, 'N', 'S', out);
+    out.push(' ');
+    format_loc_coord_into(lon, 'E', 'W', out);
     let alt_m = (i64::from(alt_raw) - 10_000_000) as f64 / 100.0;
-    Some(format!(
-        "{} {} {alt_m:.2}m {size} {hp} {vp}",
-        format_loc_coord(lat, 'N', 'S'),
-        format_loc_coord(lon, 'E', 'W')
-    ))
+    let _ = write!(out, " {alt_m:.2}m ");
+    if !format_loc_precision_into(rdata[1], out) {
+        return false;
+    }
+    out.push(' ');
+    if !format_loc_precision_into(rdata[2], out) {
+        return false;
+    }
+    out.push(' ');
+    format_loc_precision_into(rdata[3], out)
 }
 
-fn format_csync(rdata: &[u8]) -> Option<String> {
+fn format_csync_into(rdata: &[u8], out: &mut String) -> bool {
     if rdata.len() < 6 {
-        return None;
+        return false;
     }
-    let serial = read_u32(rdata, 0).ok()?;
-    let flags = read_u16(rdata, 4).ok()?;
-    let types = decode_type_bitmap(&rdata[6..])?;
-    if types.is_empty() {
-        Some(format!("{serial} {flags}"))
-    } else {
-        Some(format!("{serial} {flags} {}", types.join(" ")))
-    }
+    let (Ok(serial), Ok(flags)) = (read_u32(rdata, 0), read_u16(rdata, 4)) else {
+        return false;
+    };
+    let _ = write!(out, "{serial} {flags}");
+    decode_type_bitmap_into(&rdata[6..], out)
 }
 
-fn format_generic(rdata: &[u8]) -> String {
+fn format_generic_into(rdata: &[u8], out: &mut String) {
     if rdata.is_empty() {
-        "\\# 0".to_string()
+        out.push_str("\\# 0");
     } else {
-        format!("\\# {} {}", rdata.len(), hex_upper(rdata))
+        let _ = write!(out, "\\# {} ", rdata.len());
+        hex_upper_into(rdata, out);
     }
 }
 

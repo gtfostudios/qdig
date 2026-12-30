@@ -1,6 +1,7 @@
 //! Cross-platform system DNS resolver discovery (zero `unsafe`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::sync::OnceLock;
 
 use crate::cli::IpVersion;
 
@@ -133,6 +134,15 @@ pub fn system_nameservers(ip_version: IpVersion) -> Vec<IpAddr> {
     found
 }
 
+static CACHED_RESOLVER_CONFIG: OnceLock<ResolverConfig> = OnceLock::new();
+
+/// Returns process-cached platform resolver configuration so `-f` batch files avoid
+/// re-reading `/etc/resolv.conf` (or re-spawning PowerShell on Windows) on every query.
+#[must_use]
+pub fn system_resolver_config_cached() -> &'static ResolverConfig {
+    CACHED_RESOLVER_CONFIG.get_or_init(system_resolver_config)
+}
+
 /// Discovers configured system nameservers preserving IPv6 zone IDs and emitting warnings
 /// for scoped addresses whose zone cannot be resolved.
 #[must_use]
@@ -140,10 +150,10 @@ pub fn system_socket_addrs(
     ip_version: IpVersion,
     port: u16,
 ) -> (Vec<(SocketAddr, String)>, Vec<String>) {
-    let cfg = system_resolver_config();
+    let cfg = system_resolver_config_cached();
     let mut out = Vec::new();
-    let mut warnings = cfg.warnings;
-    for ns in cfg.nameservers {
+    let mut warnings = cfg.warnings.clone();
+    for ns in &cfg.nameservers {
         let family_ok = match ip_version {
             IpVersion::Any => true,
             IpVersion::V4 => ns.ip.is_ipv4(),

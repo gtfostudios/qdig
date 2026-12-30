@@ -1,4 +1,4 @@
-//! BIND9 `dig`-compatible argument parser supporting flags in any order, batch files, and multi-query CLI.
+//! Any-order DNS query argument parser supporting classic flags, batch files, and multi-query CLI.
 
 use std::io::Read as _;
 use std::net::IpAddr;
@@ -23,7 +23,7 @@ pub enum IpVersion {
     V6,
 }
 
-/// Output display toggles matching BIND9 `dig`'s `+[no]section` switches.
+/// Output display toggles controlled by `+[no]section` switches.
 #[derive(Debug, Clone, Copy)]
 pub struct DisplayOpts {
     pub cmd: bool,
@@ -91,6 +91,7 @@ pub struct Config {
     pub https_path: String,
     pub tls_hostname: Option<String>,
     pub batch_file: Option<String>,
+    pub sandbox: bool,
     pub timeout: Duration,
     pub tries: u32,
     pub trace: bool,
@@ -136,6 +137,7 @@ impl Default for Config {
             https_path: "/dns-query".to_string(),
             tls_hostname: None,
             batch_file: None,
+            sandbox: false,
             timeout: Duration::from_secs(5),
             tries: 3,
             trace: false,
@@ -164,6 +166,7 @@ pub fn help_text() -> String {
            -b <addr[#port]>       Source IP address (UDP; warns on TCP/fallback)\n\
            -y [alg:]name:secret   TSIG key (hmac-sha256, hmac-sha384, hmac-sha512)\n\
            -4 / -6                Force IPv4 or IPv6\n\
+           --sandbox              Enable Linux Landlock + W^X seccomp (--features sandbox)\n\
            -v, -V, --version      Print version and exit\n\
            -h, --help             Print this help and exit\n\
          \n\
@@ -197,7 +200,7 @@ pub fn help_text() -> String {
 }
 
 impl Config {
-    /// Parses a single-query BIND9 `dig`-compatible CLI argument list (excluding `argv[0]`).
+    /// Parses a single-query CLI argument list (excluding `argv[0]`).
     ///
     /// # Errors
     /// Returns [`QdigError::Usage`] on unknown flags or invalid argument values.
@@ -262,7 +265,7 @@ impl Config {
             cur.explicit_qtype = false;
         };
 
-        // 1. Walk tokens in any order (matching BIND9 dig).
+        // 1. Walk tokens in any order (classic DNS CLI convention).
         while let Some(arg) = iter.next() {
             if let Some(srv) = arg.strip_prefix('@') {
                 if srv.is_empty() {
@@ -279,6 +282,17 @@ impl Config {
                 cfg.ip_version = IpVersion::V4;
             } else if arg == "-6" {
                 cfg.ip_version = IpVersion::V6;
+            } else if arg == "--sandbox" {
+                #[cfg(not(feature = "sandbox"))]
+                {
+                    return Err(QdigError::Usage(
+                        "--sandbox requires rebuilding with --features sandbox".into(),
+                    ));
+                }
+                #[cfg(feature = "sandbox")]
+                {
+                    cfg.sandbox = true;
+                }
             } else if let Some(rest) = arg.strip_prefix("-f") {
                 let path = take_flag_val(rest, &mut iter, "-f")?;
                 cfg.batch_file = Some(path);
@@ -553,11 +567,19 @@ fn parse_subnet(raw: &str) -> Result<ClientSubnet, QdigError> {
 }
 
 fn parse_plus(cfg: &mut Config, raw: &str) -> Result<(), QdigError> {
-    let (key, val) = match raw.split_once('=') {
-        Some((k, v)) => (k.to_ascii_lowercase(), Some(v)),
-        None => (raw.to_ascii_lowercase(), None),
+    let (k_raw, val) = match raw.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (raw, None),
     };
-    match key.as_str() {
+    if k_raw.len() > 24 || !k_raw.is_ascii() {
+        return Err(QdigError::Usage(format!("Invalid option: +{raw}")));
+    }
+    let mut kbuf = [0u8; 24];
+    for (dst, &src) in kbuf.iter_mut().zip(k_raw.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let key = std::str::from_utf8(&kbuf[..k_raw.len()]).unwrap_or("");
+    match key {
         "short" => {
             cfg.display.short = true;
             cfg.display.cmd = false;

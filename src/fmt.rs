@@ -1,33 +1,51 @@
-//! BIND9 `dig`-compatible text renderer and structured `+json` formatter.
+//! Classic DNS presentation text renderer and structured `+json` formatter.
 
 use std::fmt::Write as _;
 
 use crate::cli::{Config, VERSION};
-use crate::enc::{format_ttl_units, format_when_now, hex_lower, json_escape};
+use crate::enc::{format_ttl_units_into, format_when_now_into, hex_lower_into, json_escape_into};
 use crate::net::ExchangeResult;
-use crate::wire::{class_name, rcode_name, type_name, PacketView, RrView, TYPE_CNAME, TYPE_RRSIG};
+use crate::wire::{
+    class_name_cow, rcode_name, type_name_cow, PacketView, RrView, TYPE_CNAME, TYPE_RRSIG,
+};
 
 /// Renders a single DNS exchange according to `cfg.display`.
 #[must_use]
 pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>) -> String {
+    let mut out = String::with_capacity(if cfg.display.short { 64 } else { 512 });
+    render_exchange_into(cfg, res, pkt, &mut out);
+    out
+}
+
+/// Appends a rendered DNS exchange directly into `out`, reusing caller capacity across batch/XFR queries.
+pub fn render_exchange_into(
+    cfg: &Config,
+    res: &ExchangeResult,
+    pkt: &PacketView<'_>,
+    out: &mut String,
+) {
     if cfg.display.json {
-        return render_json(res, pkt);
+        render_json_into(res, pkt, out);
+        return;
     }
     if cfg.display.short {
-        return render_short(cfg, pkt);
+        render_short_into(cfg, pkt, out);
+        return;
     }
 
-    let mut out = String::with_capacity(512);
     let d = cfg.display;
 
     if d.cmd {
-        let _ = writeln!(
-            out,
-            "\n; <<>> qdig {VERSION} <<>> {}",
-            cfg.raw_args.join(" ")
-        );
-        let _ = writeln!(out, "; (1 server found)");
-        let _ = writeln!(out, ";; global options: +cmd");
+        out.push_str("\n; <<>> qdig ");
+        out.push_str(VERSION);
+        out.push_str(" <<>> ");
+        for (i, a) in cfg.raw_args.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(a);
+        }
+        out.push_str("\n; (1 server found)\n;; global options: +cmd\n");
     }
 
     if res.truncated_fallback && d.comments {
@@ -43,13 +61,13 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
             rcode_name(h.rcode),
             h.id
         );
-        let flags = format_flags(h);
+        out.push_str(";; flags: ");
+        write_flags_into(h, out);
         let _ = writeln!(
             out,
-            ";; flags: {flags}; QUERY: {}, ANSWER: {}, AUTHORITY: {}, ADDITIONAL: {}",
+            "; QUERY: {}, ANSWER: {}, AUTHORITY: {}, ADDITIONAL: {}\n",
             h.qdcount, h.ancount, h.nscount, h.arcount
         );
-        out.push('\n');
 
         if let Some(edns) = &pkt.edns {
             let _ = writeln!(out, ";; OPT PSEUDOSECTION:");
@@ -60,12 +78,17 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
                 edns.version, edns.udp_size
             );
             if let Some(nsid) = &edns.nsid {
-                let text = ascii_preview(nsid);
-                let _ = writeln!(out, "; NSID: {} (\"{text}\")", hex_lower(nsid));
+                out.push_str("; NSID: ");
+                hex_lower_into(nsid, out);
+                out.push_str(" (\"");
+                write_ascii_preview_into(nsid, out);
+                out.push_str("\")\n");
             }
             if let Some(cookie) = &edns.cookie {
                 let status = cookie_status(cookie, res.sent_cookie);
-                let _ = writeln!(out, "; COOKIE: {} ({status})", hex_lower(cookie));
+                out.push_str("; COOKIE: ");
+                hex_lower_into(cookie, out);
+                let _ = writeln!(out, " ({status})");
             }
             for (code, text) in &edns.ede {
                 if text.is_empty() {
@@ -84,8 +107,8 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
                 out,
                 ";{:<31}{}\t{}",
                 q.name,
-                class_name(q.qclass),
-                type_name(q.qtype)
+                class_name_cow(q.qclass),
+                type_name_cow(q.qtype)
             );
         }
         out.push('\n');
@@ -96,7 +119,7 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
             let _ = writeln!(out, ";; ANSWER SECTION:");
         }
         for rr in &pkt.answers {
-            write_rr(&mut out, pkt, rr, d.ttlunits);
+            write_rr(out, pkt, rr, d.ttlunits);
         }
         if d.comments {
             out.push('\n');
@@ -108,7 +131,7 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
             let _ = writeln!(out, ";; AUTHORITY SECTION:");
         }
         for rr in &pkt.authority {
-            write_rr(&mut out, pkt, rr, d.ttlunits);
+            write_rr(out, pkt, rr, d.ttlunits);
         }
         if d.comments {
             out.push('\n');
@@ -120,7 +143,7 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
             let _ = writeln!(out, ";; ADDITIONAL SECTION:");
         }
         for rr in &pkt.additional {
-            write_rr(&mut out, pkt, rr, d.ttlunits);
+            write_rr(out, pkt, rr, d.ttlunits);
         }
         if d.comments {
             out.push('\n');
@@ -137,7 +160,7 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
             };
             let _ = writeln!(
                 out,
-                "{:<23}\t0\tANY\tTSIG\t{} {} {} {} {} {} ({status})",
+                "{:<23}\t0\tANY\tTSIG\t{} {} {} {} {} {} ({status})\n",
                 tsig.name,
                 tsig.algorithm,
                 tsig.time_signed,
@@ -146,7 +169,6 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
                 tsig.original_id,
                 rcode_name(tsig.error),
             );
-            out.push('\n');
         }
     }
 
@@ -160,24 +182,20 @@ pub fn render_exchange(cfg: &Config, res: &ExchangeResult, pkt: &PacketView<'_>)
             res.server_label,
             res.proto.as_str()
         );
-        let _ = writeln!(out, ";; WHEN: {}", format_when_now());
-        let _ = writeln!(out, ";; MSG SIZE  rcvd: {}\n", res.bytes.len());
+        out.push_str(";; WHEN: ");
+        format_when_now_into(out);
+        let _ = writeln!(out, "\n;; MSG SIZE  rcvd: {}\n", res.bytes.len());
     }
-
-    out
 }
 
-fn ascii_preview(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|&b| {
-            if (0x20..=0x7e).contains(&b) {
-                b as char
-            } else {
-                '.'
-            }
-        })
-        .collect()
+fn write_ascii_preview_into(bytes: &[u8], out: &mut String) {
+    for &b in bytes {
+        out.push(if (0x20..=0x7e).contains(&b) {
+            b as char
+        } else {
+            '.'
+        });
+    }
 }
 
 fn cookie_status(cookie: &[u8], sent: Option<[u8; 8]>) -> &'static str {
@@ -196,83 +214,82 @@ fn cookie_status(cookie: &[u8], sent: Option<[u8; 8]>) -> &'static str {
     }
 }
 
-fn render_short(cfg: &Config, pkt: &PacketView<'_>) -> String {
-    let mut out = String::new();
+fn render_short_into(cfg: &Config, pkt: &PacketView<'_>, out: &mut String) {
     for rr in &pkt.answers {
-        // Print target type answers, CNAME hops, and RRSIG when +dnssec is active (matching BIND9 dig +short).
+        // Print target type answers, CNAME hops, and RRSIG when +dnssec is active (+short convention).
         if rr.rtype == cfg.qtype
             || rr.rtype == TYPE_CNAME
             || cfg.qtype == 255
             || (cfg.dnssec && rr.rtype == TYPE_RRSIG)
         {
-            let _ = writeln!(out, "{}", pkt.format_rdata(rr));
+            pkt.format_rdata_into(rr, out);
+            out.push('\n');
         }
     }
-    out
 }
 
 fn write_rr(out: &mut String, pkt: &PacketView<'_>, rr: &RrView<'_>, ttlunits: bool) {
-    let ttl_s = if ttlunits {
-        format_ttl_units(rr.ttl)
+    let _ = write!(out, "{:<23}\t", rr.name);
+    if ttlunits {
+        format_ttl_units_into(rr.ttl, out);
     } else {
-        rr.ttl.to_string()
-    };
-    let _ = writeln!(
-        out,
-        "{:<23}\t{ttl_s}\t{}\t{}\t{}",
-        rr.name,
-        class_name(rr.rclass),
-        type_name(rr.rtype),
-        pkt.format_rdata(rr)
-    );
-}
-
-fn format_flags(h: &crate::wire::Header) -> String {
-    let mut f = Vec::with_capacity(7);
-    if h.qr {
-        f.push("qr");
+        let _ = write!(out, "{}", rr.ttl);
     }
-    if h.aa {
-        f.push("aa");
-    }
-    if h.tc {
-        f.push("tc");
-    }
-    if h.rd {
-        f.push("rd");
-    }
-    if h.ra {
-        f.push("ra");
-    }
-    if h.ad {
-        f.push("ad");
-    }
-    if h.cd {
-        f.push("cd");
-    }
-    f.join(" ")
-}
-
-fn render_json(res: &ExchangeResult, pkt: &PacketView<'_>) -> String {
-    let h = &pkt.header;
-    let mut out = String::with_capacity(512);
     let _ = write!(
         out,
-        "{{\"id\":{},\"status\":\"{}\",\"flags\":\"{}\",\"protocol\":\"{}\",\"server\":\"{}#{}\",\"query_time_ms\":{},\"msg_size\":{},\"answers\":[",
+        "\t{}\t{}\t",
+        class_name_cow(rr.rclass),
+        type_name_cow(rr.rtype)
+    );
+    pkt.format_rdata_into(rr, out);
+    out.push('\n');
+}
+
+fn write_flags_into(h: &crate::wire::Header, out: &mut String) {
+    let mut first = true;
+    for (set, name) in [
+        (h.qr, "qr"),
+        (h.aa, "aa"),
+        (h.tc, "tc"),
+        (h.rd, "rd"),
+        (h.ra, "ra"),
+        (h.ad, "ad"),
+        (h.cd, "cd"),
+    ] {
+        if set {
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            out.push_str(name);
+        }
+    }
+}
+
+fn render_json_into(res: &ExchangeResult, pkt: &PacketView<'_>, out: &mut String) {
+    let h = &pkt.header;
+    let _ = write!(
+        out,
+        "{{\"id\":{},\"status\":\"{}\",\"flags\":\"",
         h.id,
-        rcode_name(h.rcode),
-        format_flags(h),
+        rcode_name(h.rcode)
+    );
+    write_flags_into(h, out);
+    let _ = write!(
+        out,
+        "\",\"protocol\":\"{}\",\"server\":\"{}#{}\",\"query_time_ms\":{},\"msg_size\":{},\"answers\":[",
         res.proto.as_str(),
         res.server_addr.ip(),
         res.server_addr.port(),
         res.elapsed.as_millis(),
         res.bytes.len(),
     );
-    write_json_rrs(&mut out, pkt, &pkt.answers);
+    let mut scratch = String::with_capacity(128);
+    write_json_rrs(out, pkt, &pkt.answers, &mut scratch);
     out.push_str("],\"authority\":[");
-    write_json_rrs(&mut out, pkt, &pkt.authority);
+    write_json_rrs(out, pkt, &pkt.authority, &mut scratch);
     out.push_str("],\"additional\":[");
-    write_json_rrs(&mut out, pkt, &pkt.additional);
+    write_json_rrs(out, pkt, &pkt.additional, &mut scratch);
     out.push(']');
     if let Some(edns) = &pkt.edns {
         let _ = write!(
@@ -281,12 +298,13 @@ fn render_json(res: &ExchangeResult, pkt: &PacketView<'_>) -> String {
             edns.version, edns.udp_size, edns.do_bit
         );
         if let Some(nsid) = &edns.nsid {
-            let _ = write!(
-                out,
-                ",\"nsid\":{{\"hex\":\"{}\",\"text\":\"{}\"}}",
-                hex_lower(nsid),
-                json_escape(&ascii_preview(nsid))
-            );
+            out.push_str(",\"nsid\":{\"hex\":\"");
+            hex_lower_into(nsid, out);
+            out.push_str("\",\"text\":\"");
+            scratch.clear();
+            write_ascii_preview_into(nsid, &mut scratch);
+            json_escape_into(&scratch, out);
+            out.push_str("\"}");
         }
         if !edns.ede.is_empty() {
             out.push_str(",\"ede\":[");
@@ -294,27 +312,26 @@ fn render_json(res: &ExchangeResult, pkt: &PacketView<'_>) -> String {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(
-                    out,
-                    "{{\"code\":{code},\"text\":\"{}\"}}",
-                    json_escape(text)
-                );
+                let _ = write!(out, "{{\"code\":{code},\"text\":\"");
+                json_escape_into(text, out);
+                out.push_str("\"}");
             }
             out.push(']');
         }
         if let Some(cookie) = &edns.cookie {
             let status = cookie_status(cookie, res.sent_cookie);
             let client = if cookie.len() >= 8 {
-                hex_lower(&cookie[..8])
+                &cookie[..8]
             } else {
-                hex_lower(cookie)
+                cookie.as_slice()
             };
-            let _ = write!(
-                out,
-                ",\"cookie\":{{\"client\":\"{client}\",\"status\":\"{status}\"",
-            );
+            out.push_str(",\"cookie\":{\"client\":\"");
+            hex_lower_into(client, out);
+            let _ = write!(out, "\",\"status\":\"{status}\"");
             if cookie.len() > 8 {
-                let _ = write!(out, ",\"server\":\"{}\"", hex_lower(&cookie[8..]));
+                out.push_str(",\"server\":\"");
+                hex_lower_into(&cookie[8..], out);
+                out.push('"');
             }
             out.push('}');
         }
@@ -326,37 +343,49 @@ fn render_json(res: &ExchangeResult, pkt: &PacketView<'_>) -> String {
             Some(false) => "false",
             None => "null",
         };
+        out.push_str(",\"tsig\":{\"name\":\"");
+        json_escape_into(&tsig.name, out);
+        out.push_str("\",\"algorithm\":\"");
+        json_escape_into(&tsig.algorithm, out);
         let _ = write!(
             out,
-            ",\"tsig\":{{\"name\":\"{}\",\"algorithm\":\"{}\",\"time_signed\":{},\"fudge\":{},\"error\":\"{}\",\"verified\":{verified_s}",
-            json_escape(&tsig.name),
-            json_escape(&tsig.algorithm),
+            "\",\"time_signed\":{},\"fudge\":{},\"error\":\"{}\",\"verified\":{verified_s}",
             tsig.time_signed,
             tsig.fudge,
             rcode_name(tsig.error),
         );
         if let Some(err) = &res.tsig_error {
-            let _ = write!(out, ",\"detail\":\"{}\"", json_escape(err));
+            out.push_str(",\"detail\":\"");
+            json_escape_into(err, out);
+            out.push('"');
         }
         out.push('}');
     }
     out.push_str("}\n");
-    out
 }
 
-fn write_json_rrs(out: &mut String, pkt: &PacketView<'_>, rrs: &[RrView<'_>]) {
+fn write_json_rrs(
+    out: &mut String,
+    pkt: &PacketView<'_>,
+    rrs: &[RrView<'_>],
+    scratch: &mut String,
+) {
     for (i, rr) in rrs.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let data = json_escape(&pkt.format_rdata(rr));
+        out.push_str("{\"name\":\"");
+        json_escape_into(&rr.name, out);
         let _ = write!(
             out,
-            "{{\"name\":\"{}\",\"ttl\":{},\"class\":\"{}\",\"type\":\"{}\",\"data\":\"{data}\"}}",
-            json_escape(&rr.name),
+            "\",\"ttl\":{},\"class\":\"{}\",\"type\":\"{}\",\"data\":\"",
             rr.ttl,
-            class_name(rr.rclass),
-            type_name(rr.rtype)
+            class_name_cow(rr.rclass),
+            type_name_cow(rr.rtype)
         );
+        scratch.clear();
+        pkt.format_rdata_into(rr, scratch);
+        json_escape_into(scratch, out);
+        out.push_str("\"}");
     }
 }

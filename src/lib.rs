@@ -1,4 +1,4 @@
-//! Zero-dependency, zero-copy Rust DNS query CLI modeled on BIND9 `dig`.
+//! Zero-dependency, zero-copy Rust DNS query CLI with `dig`-compatible flags and structured `+json` output.
 #![forbid(unsafe_code)]
 
 pub mod cli;
@@ -55,6 +55,9 @@ where
         return 0;
     }
 
+    #[cfg(feature = "sandbox")]
+    let want_sandbox = first.sandbox;
+
     let queries = if let Some(path) = &first.batch_file {
         match Config::parse_batch_file(path, first) {
             Ok(list) => list,
@@ -67,11 +70,30 @@ where
         parsed
     };
 
+    // Apply optional Linux Landlock + W^X seccomp-bpf confinement AFTER reading any -f batch file.
+    #[cfg(feature = "sandbox")]
+    if want_sandbox {
+        let mut ports: Vec<u16> = queries.iter().map(|q| q.port).collect();
+        if queries.iter().any(|q| q.trace) {
+            ports.push(53);
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        let policy = qdig_sandbox::SandboxPolicy::standard(qdig_sandbox::SandboxMode::Auto)
+            .allow_ro("/sys/class/net")
+            .allow_tcp_ports(ports);
+        if let Err(err) = qdig_sandbox::apply_sandbox(&policy) {
+            let _ = writeln!(stderr, ";; sandbox failed: {err}");
+            return 1;
+        }
+    }
+
     let mut pool = TcpPool::new();
+    let mut out_buf = String::with_capacity(512);
     let mut exit_code = 0;
 
     for cfg in &queries {
-        let code = run_one_query(cfg, &mut pool, &mut stdout, &mut stderr);
+        let code = run_one_query(cfg, &mut pool, &mut out_buf, &mut stdout, &mut stderr);
         if code != 0 && exit_code == 0 {
             exit_code = code;
         }
@@ -91,6 +113,7 @@ fn emit_warnings<E: Write>(warnings: &[String], stderr: &mut E) {
 fn run_one_query<W: Write, E: Write>(
     cfg: &Config,
     pool: &mut TcpPool,
+    out_buf: &mut String,
     stdout: &mut W,
     stderr: &mut E,
 ) -> i32 {
@@ -106,8 +129,9 @@ fn run_one_query<W: Write, E: Write>(
             emit_warnings(&hop.warnings, stderr);
             match PacketView::parse(&hop.bytes) {
                 Ok(pkt) => {
-                    let rendered = fmt::render_exchange(cfg, &hop, &pkt);
-                    let _ = stdout.write_all(rendered.as_bytes());
+                    out_buf.clear();
+                    fmt::render_exchange_into(cfg, &hop, &pkt, out_buf);
+                    let _ = stdout.write_all(out_buf.as_bytes());
                 }
                 Err(err) => {
                     let _ = writeln!(stderr, ";; {err}");
@@ -119,25 +143,16 @@ fn run_one_query<W: Write, E: Write>(
     }
 
     if cfg.qtype == TYPE_AXFR || cfg.qtype == TYPE_IXFR {
-        let frames = match net::execute_xfr(cfg) {
-            Ok(f) => f,
-            Err(err) => {
-                let _ = writeln!(stderr, ";; {err}");
-                return err.exit_code();
-            }
-        };
-        for res in frames {
+        // Stream AXFR/IXFR frames directly to stdout with O(1) memory & single packet parse.
+        let res = net::execute_xfr_streaming(cfg, |res, pkt| {
             emit_warnings(&res.warnings, stderr);
-            match PacketView::parse(&res.bytes) {
-                Ok(pkt) => {
-                    let rendered = fmt::render_exchange(cfg, &res, &pkt);
-                    let _ = stdout.write_all(rendered.as_bytes());
-                }
-                Err(err) => {
-                    let _ = writeln!(stderr, ";; {err}");
-                    return err.exit_code();
-                }
-            }
+            out_buf.clear();
+            fmt::render_exchange_into(cfg, &res, pkt, out_buf);
+            let _ = stdout.write_all(out_buf.as_bytes());
+        });
+        if let Err(err) = res {
+            let _ = writeln!(stderr, ";; {err}");
+            return err.exit_code();
         }
         return 0;
     }
@@ -158,7 +173,8 @@ fn run_one_query<W: Write, E: Write>(
         }
     };
 
-    let rendered = fmt::render_exchange(cfg, &res, &pkt);
-    let _ = stdout.write_all(rendered.as_bytes());
+    out_buf.clear();
+    fmt::render_exchange_into(cfg, &res, &pkt, out_buf);
+    let _ = stdout.write_all(out_buf.as_bytes());
     0
 }
