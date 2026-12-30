@@ -4,31 +4,34 @@ Every number below was measured on real machines using local loopback UDP/TCP mo
 
 ## Binary Footprint & Dynamic Libraries
 
-Release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`, zero external crates. Cross-compiled with `rustc 1.101.0` on Ubuntu 24.04.5 (`x86_64`).
+Release profile: `opt-level = 3`, `lto = "thin"` (`lto = "fat"` in `release-dist`), `codegen-units = 1`, `strip = true`, `panic = "abort"`.
 
-| Binary | Size (bytes) | Size | Dynamic Libraries (`ldd`) |
-| :--- | :--- | :--- | :--- |
-| `/usr/bin/dig` (`DiG 9.20.24-1ubuntu0.5-Ubuntu`, ARM64) | 199,584 | 194.9 KiB | 33 |
-| `qdig` (`aarch64-unknown-linux-gnu`) | 463,664 | 452.8 KiB | 4 (`vdso`, `libgcc_s`, `libc`, `ld-linux`) |
-| `qdig` (`x86_64-unknown-linux-gnu`) | 473,440 | 462.3 KiB | 4 |
-| `qdig.exe` (`x86_64-pc-windows-gnu`) | 495,104 | 483.5 KiB | Windows system DLLs only |
-| `qdig` (`x86_64-unknown-linux-musl`) | 590,600 | 576.8 KiB | 0 (statically linked) |
-
-## Phase 0 Baseline (`dig` Alone, ARM64)
-
-Measured before writing `qdig` on ARM64 Cortex-A76 (Ubuntu 26.04.1, kernel `7.0.0-1024-raspi`), 1 warmup + 7 runs median against a local mock UDP+TCP server:
-
-| Command | Median Wall Time | Max RSS |
+| Binary | Size | Dynamic Libraries (`ldd`) |
 | :--- | :--- | :--- |
-| `dig -v` | 15.82 ms | 13.80 MiB |
-| `dig +short` (UDP) | 31.98 ms | 18.45 MiB |
-| `dig` full output (UDP) | 31.98 ms | 18.45 MiB |
-| `dig +tcp` | 31.99 ms | 18.46 MiB |
-| `dig +dnssec` | 32.02 ms | 18.46 MiB |
+| `/usr/bin/dig` (`DiG 9.20.24-1ubuntu0.5-Ubuntu`, ARM64) | 194.9 KiB | 33 |
+| `qdig` v0.2.0 (`aarch64-unknown-linux-gnu`, `release-dist`, `--features simd`) | 582 KiB | 4 (`vdso`, `libgcc_s`, `libc`, `ld-linux`) |
+| `qdig` v0.2.0 (`x86_64-unknown-linux-gnu`, `release`, default zero-dep) | 662 KiB | 4 |
+| `qdig` v0.2.0 (`x86_64-unknown-linux-gnu`, `release`, `--features simd`) | 690 KiB | 4 |
+| `qdig` v0.2.0 (`x86_64-unknown-linux-musl`, `release-dist`, `--features simd`) | 705 KiB | 0 (statically linked) |
 
-Note: BIND9 `dig` showed lower wall times (~16 ms) in the later head-to-head run on the same host because the mock responder and host thermal/frequency state differed between sessions; the head-to-head numbers below were collected back-to-back in the same run.
+## In-Process Micro-Benchmarks (v0.2.0 SWAR + Opt-In SIMD)
 
-## Head-to-Head ARM64 Results
+Measured on Intel Core i9-14900K (Ubuntu 24.04.5, `x86_64`, `--release`, median ns/op across repeated iterations) comparing pre-optimization baseline against v0.2.0 pure-safe SWAR/LUT/zero-alloc (default) and v0.2.0 with `--features simd` (`AVX2` + `SHA-NI`).
+
+| Hot Kernel | Baseline | v0.2.0 Default (0 `unsafe`) | v0.2.0 `--features simd` | Total Speedup |
+| :--- | :--- | :--- | :--- | :--- |
+| `hex_upper` (1 KiB RDATA) | 1100.7 ns | 626.3 ns | 87.6 ns | 12.6x |
+| `json_escape` (clean ASCII) | 123.8 ns | 12.2 ns | 12.4 ns | 10.0x |
+| `base64_encode` (1 KiB) | 1012.5 ns | 458.6 ns | 111.6 ns | 9.1x |
+| `sha256` (1 KiB) | 2599.4 ns | 2607.3 ns | 430.4 ns | 6.0x |
+| `hmac_sha256` (1 KiB) | 3080.4 ns | 3093.4 ns | 526.7 ns | 5.8x |
+| `verify_tsig` (query reply) | 940.5 ns | 923.2 ns | 248.6 ns | 3.8x |
+| `NSEC` type bitmap format (`leading_zeros`) | 237.3 ns | 90.7 ns | 80.5 ns | 2.9x |
+| `render_exchange` (`+json`) | 2572.3 ns | 1044.2 ns | 964.2 ns | 2.7x |
+| `base64_decode` (1 KiB, 256-entry LUT) | 1544.5 ns | 644.6 ns | 634.7 ns | 2.4x |
+| `render_exchange` (text) | 2152.3 ns | 1352.8 ns | 1165.8 ns | 1.8x |
+
+## Head-to-Head ARM64 Results (CLI End-to-End)
 
 Host: ARM64 Cortex-A76, Ubuntu 26.04.1 (kernel `7.0.0-1024-raspi`). Both binaries ran back-to-back against the same local mock UDP+TCP server (1 warmup + 7 runs median).
 
@@ -40,23 +43,22 @@ Host: ARM64 Cortex-A76, Ubuntu 26.04.1 (kernel `7.0.0-1024-raspi`). Both binarie
 | `+tcp` | 16.49 ms | 18.45 MiB | 1.54 ms | 1.82 MiB | 10.7x faster, 10.1x less RAM |
 | `+dnssec` (DO + RRSIG) | 16.33 ms | 18.46 MiB | 1.24 ms | 1.95 MiB | 13.2x faster, 9.5x less RAM |
 
-## Multi-Architecture Fleet Matrix
+## Multi-Architecture Verification Matrix
 
 | Hardware / CPU Features | OS / libc | Build | `+short` UDP Latency | Max RSS | `diff_vs_dig.py` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| ARM64 Cortex-A76 | Ubuntu 26.04.1 | `aarch64-gnu` | 1.37 ms (`dig`: 16.04 ms) | 1.94 MiB (`dig`: 18.46 MiB) | 24/24 |
-| Intel Celeron J4105 (`sse4_2`, `aes`, `sha_ni`, no AVX/AVX2) | Ubuntu 26.10 / glibc 2.44 | `x86_64-musl` | 1.13 ms (`dig`: 28.39 ms) | 0.53 MiB (`dig`: 17.05 MiB) | 24/24 |
-| Intel Celeron J4105 (no AVX/AVX2) | Ubuntu 26.10 / glibc 2.44 | `x86_64-gnu` | 2.11 ms (`dig`: 28.39 ms) | 2.25 MiB (`dig`: 17.05 MiB) | 24/24 |
-| Second Celeron J4105 (no AVX/AVX2) | Ubuntu 26.10 | `x86_64-musl` | smoke check only | n/a | live `1.1.1.1` passed |
-| Intel Core i7-6700HQ | Ubuntu 26.04.1 / glibc 2.43 | `x86_64-musl` | 0.80 ms (`dig`: 12.92 ms) | 0.46 MiB (`dig`: 17.52 MiB) | 24/24 |
-| Intel Core i9-14900K (WSL2) | Ubuntu 24.04.5 / glibc 2.39 | `x86_64-gnu` | no `dig` installed | n/a | 11/11 `cargo test --release` |
-| Intel Core i9-14900K (Windows 11) | Windows 11 build 26300 | `x86_64-pc-windows-gnu` | 6.25 ms avg cold `-v` (5 runs) | n/a | 6/6 unit tests + live checks |
+| ARM64 Cortex-A76 (`neon`, `sha2`) | Ubuntu 26.04.1 | `aarch64-gnu` (`--features simd`) | 1.37 ms (`dig`: 16.04 ms) | 1.94 MiB (`dig`: 18.46 MiB) | 38/38 |
+| Intel Celeron J4105 (`sse4_2`, `ssse3`, `sha_ni`, no AVX/AVX2) | Ubuntu 26.10 / glibc 2.44 | `x86_64-musl` (`--features simd`) | 1.13 ms (`dig`: 28.39 ms) | 0.53 MiB (`dig`: 17.05 MiB) | 38/38 |
+| Intel Celeron J4105 (no AVX/AVX2) | Ubuntu 26.10 / glibc 2.44 | `x86_64-gnu` | 2.11 ms (`dig`: 28.39 ms) | 2.25 MiB (`dig`: 17.05 MiB) | 24/24 (v0.1.0) |
+| Intel Core i7-6700HQ (`avx2`) | Ubuntu 26.04.1 / glibc 2.43 | `x86_64-musl` | 0.80 ms (`dig`: 12.92 ms) | 0.46 MiB (`dig`: 17.52 MiB) | 24/24 (v0.1.0) |
+| Intel Core i9-14900K (`avx2`, `sha_ni`) | Ubuntu 24.04.5 / glibc 2.39 | `x86_64-gnu` (`--all-features`) | n/a (no `dig`) | n/a | 26/26 `cargo test --all-features` |
+| Intel Core i9-14900K (Windows 11) | Windows 11 build 26300 | `x86_64-pc-windows-gnu` | 6.25 ms avg cold `-v` (5 runs) | n/a | unit tests + live checks |
 
 Why is `musl` both faster and ~4x smaller in RSS than `gnu` on Linux? Dynamic glibc startup maps shared objects, runs relocations, and allocates larger initial arenas. A static `musl` binary maps straight into `main` with minimal memory overhead.
 
 ## Reproducing
 
-Run the differential parity suite against your system `dig`:
+Run the 38-case differential parity suite against your system `dig`:
 
 ```bash
 python3 tests/diff_vs_dig.py target/release/qdig
@@ -69,4 +71,4 @@ Measure `-v` cold-start RSS and wall time with GNU `time`:
 /usr/bin/time -f "elapsed=%e maxrss_kb=%M" /usr/bin/dig -v
 ```
 
-For UDP/TCP loopback timing, run the mock server from `tests/diff_vs_dig.py` or your own local authoritative stub on `127.0.0.1:<port>` so external network latency does not pollute the numbers, discard 1 warmup run, and take the median of 7 runs.
+For UDP/TCP loopback timing, run the mock server from `tests/diff_vs_dig.py` or a local authoritative stub on `127.0.0.1:<port>` so external network latency does not pollute the numbers, discard 1 warmup run, and take the median of 7 runs.

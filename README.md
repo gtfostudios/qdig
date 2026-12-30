@@ -1,19 +1,19 @@
 # qdig
 
-`qdig` is a zero-dependency, `#![forbid(unsafe_code)]` Rust DNS query CLI modeled on BIND9 `dig`. It compiles to a single 453 to 577 KiB binary on Linux and Windows, parses DNS wire packets directly from borrowed byte slices, and emits `dig`-compatible text or structured `+json`.
+`qdig` is a fast, zero-dependency, `#![forbid(unsafe_code)]` Rust DNS query CLI with `dig`-compatible flags and structured `+json` output. It compiles to a single 580 to 705 KiB binary on Linux and Windows, parses DNS wire packets directly from borrowed byte slices, and adds opt-in hardware SIMD (`--features simd`), encrypted DNS (`--features tls`), and Linux self-sandboxing (`--features sandbox`).
 
-Status: v0.1.0 (pre-1.0) | License: MIT OR Apache-2.0
+Status: v0.2.0 (pre-1.0) | License: MIT OR Apache-2.0
 
 [Install](INSTALL.md) | [Benchmarks](BENCHMARKS.md) | [Compatibility](COMPATIBILITY.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
 ## Why We Built It
 
-BIND9 `dig` is the standard tool for DNS debugging and it handles far more of the protocol than `qdig` ever will. On modern Ubuntu, though, invoking `/usr/bin/dig` drags in 33 shared libraries (OpenSSL, libisc, libdns, libuv, libxml2, and more) just to send a 40-byte UDP packet and print an IP address. In automation, health checks, and AI tool loops that shell out to `dig` dozens of times per minute, that startup cost adds up.
+BIND9 `dig` is the standard tool for DNS debugging and it covers far more of the protocol than `qdig` ever will. On modern Ubuntu, though, invoking `/usr/bin/dig` drags in 33 shared libraries (OpenSSL, libisc, libdns, libuv, libxml2, and more) just to send a 40-byte UDP packet and print an IP address. In automation, health checks, and agent tool loops that shell out to DNS queries dozens of times per minute, that startup cost adds up.
 
 We built `qdig` with three simple goals:
-- Zero external crates in `Cargo.toml` and `#![forbid(unsafe_code)]` across the entire crate.
-- Fast startup and low memory use by writing directly into a stack `[u8; 512]` query buffer, reading UDP replies into a stack `[u8; 4096]` buffer, and borrowing names and RDATA from `PacketView<'a>`.
-- Familiar `dig` syntax (`@server`, `-x`, `-p`, `-t`, `+short`, `+dnssec`, `+trace`, `+noall +answer`) plus built-in `+json` when scripts want structured output.
+- Keep the default build strictly zero external crates with `#![forbid(unsafe_code)]` across the entire core crate.
+- Minimize startup latency and memory use by writing queries into a stack `[u8; 512]` buffer, receiving UDP replies into a stack `[u8; 4096]` buffer, and borrowing names and RDATA directly from `PacketView<'a>`.
+- Support familiar `dig` syntax (`@server`, `-x`, `-f`, `-y`, `+short`, `+dnssec`, `+trace`, `+keepopen`, `+noall +answer`) alongside structured `+json` and opt-in DoT/DoH, SIMD acceleration, and kernel sandboxing.
 
 ## Head-to-Head Numbers
 
@@ -28,11 +28,11 @@ Measured against BIND9 `DiG 9.20.24-1ubuntu0.5-Ubuntu` on local loopback UDP and
 | Intel Celeron J4105 (`x86_64-gnu`, Ubuntu 26.10) `+short` | 28.39 ms / 17.05 MiB | 2.11 ms / 2.25 MiB | 13.5x faster, 7.6x less RAM |
 | Intel Core i7-6700HQ (`x86_64-musl`, Ubuntu 26.04.1) `+short` | 12.92 ms / 17.52 MiB | 0.80 ms / 0.46 MiB | 16.2x faster, 38.1x less RAM |
 
-Honest trade-off: `/usr/bin/dig` is smaller on disk (194.9 KiB vs 452.8 KiB for `qdig` on ARM64 and 576.8 KiB for static `musl` on x86_64) because BIND9 relies on 33 dynamically linked system libraries that are already installed on the machine. `qdig` trades ~260 KiB of extra file size for zero runtime DNS/TLS dependencies (only 4 base system libs on glibc, and 0 on static `musl`). Full tables and reproduction commands are in [BENCHMARKS.md](BENCHMARKS.md).
+Honest trade-off: `/usr/bin/dig` is smaller on disk (194.9 KiB vs 582 KiB for `qdig` on ARM64 and 705 KiB for static `musl` on x86_64 with `--features simd`) because BIND9 links dynamically against 33 pre-installed system libraries. `qdig` trades extra binary size for zero runtime DNS/TLS dependencies in the default build (4 base system libs on glibc, 0 on static `musl`). Full tables, micro-benchmarks, and reproduction commands are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Quickstart
 
-Build from source (requires only a Rust toolchain, no C libraries):
+Build the default zero-dependency binary from source (requires only Rust 1.88+):
 
 ```bash
 git clone https://github.com/gtfostudios/qdig.git
@@ -40,6 +40,14 @@ cd qdig
 cargo build --release
 sudo install -m 0755 target/release/qdig /usr/local/bin/qdig
 ```
+
+Optional Cargo features (all off by default):
+
+| Feature | Adds | Extra Crates |
+| :--- | :--- | :--- |
+| `--features simd` | Runtime-dispatched `SHA-NI`/`ARMv8 SHA2` and `AVX2`/`SSSE3`/`NEON` Hex, Base64, and subslice kernels (`crates/qdig-simd`) | 0 external crates |
+| `--features tls` | DoT (`+tls`, RFC 7858), DoH POST (`+https`, RFC 8484), DoH GET (`+https-get`, `base64url`), and `+keepopen` TLS pooling | `rustls`, `rustls-pki-types`, `webpki-roots` |
+| `--features sandbox` | Linux `Landlock` + `W^X` `seccomp-bpf` self-confinement via `--sandbox` (`crates/qdig-sandbox`) | `libc` (Linux only) |
 
 Common queries:
 
@@ -53,11 +61,17 @@ qdig @1.1.1.1 -x 1.1.1.1 +short
 # DNSSEC query with DO bit and RRSIG output
 qdig @1.1.1.1 example.com A +dnssec
 
-# Iterative delegation trace from built-in IANA root hints
+# Batch queries over one persistent TCP connection
+printf "example.com A\nexample.com AAAA\n" | qdig @1.1.1.1 -f - +tcp +keepopen +short
+
+# Iterative delegation trace from built-in IPv4/IPv6 root hints
 qdig example.com A +trace
 
 # Structured JSON output
 qdig @1.1.1.1 example.com A +json
+
+# Encrypted DoH GET query (when built with --features tls)
+qdig @1.1.1.1 example.com A +https-get +tls-hostname=cloudflare-dns.com +short
 ```
 
 Windows PowerShell note: `@` is the PowerShell splatting operator, so quote `@server` when invoking `qdig.exe`:
@@ -68,27 +82,24 @@ Windows PowerShell note: `@` is the PowerShell splatting operator, so quote `@se
 
 ## Core Features & Compatibility
 
-- **Transport & resilience:** UDP with automatic `TC=1` fallback to TCP (`+ignore` disables fallback, `+tcp` / `+vc` forces TCP), `TCP_NODELAY`, configurable `+time=`, `+tries=`, `+retry=`, `-p`, `-b addr[#port]`, and `-4` / `-6`.
-- **Wire codec:** Zero-copy `PacketView<'a>` with loop-safe compression pointer decoding (max 128 jumps) and presentation formatters for 25 common record types (`A`, `AAAA`, `NS`, `CNAME`, `SOA`, `PTR`, `HINFO`, `MX`, `TXT`, `SRV`, `NAPTR`, `OPT`, `DS`, `SSHFP`, `RRSIG`, `NSEC`, `DNSKEY`, `NSEC3`, `NSEC3PARAM`, `TLSA`, `SVCB`, `HTTPS`, `SPF`, `ANY`, `CAA`) plus RFC 3597 `TYPE<n>` / `\#`.
-- **EDNS0 & diagnostics:** `+dnssec`, `+edns[=0]` / `+noedns`, `+bufsize=`, `+nsid`, `+subnet=ip/prefix`, Extended DNS Errors (`EDE`, RFC 8914), `+ttlunits`, `+noall` / `+all`, per-section toggles, and `+json`.
-- **System resolver discovery:** Reads `/etc/resolv.conf` on Unix and parses `ipconfig /all` on Windows, with no `unsafe` FFI calls.
-- **BIND9 differences:** `DS` hex digests print contiguously without BIND9's visual 56-character space wrap, and features like TSIG, AXFR, DoT/DoH, IDNA, and batch `-f` files are not implemented. See [COMPATIBILITY.md](COMPATIBILITY.md) and the upstream [BIND9 `dig` manual](https://bind9.readthedocs.io/en/latest/manpages.html#dig-dns-lookup-utility).
+- **Transport & resilience:** UDP with automatic `TC=1` fallback to TCP (`+ignore` disables fallback, `+tcp` / `+vc` forces TCP), persistent `+keepopen` pooling across TCP/DoT/DoH, streaming multi-message `AXFR`/`IXFR`, `TCP_NODELAY`, configurable `+time=`, `+tries=`, `+retry=`, `-p`, `-b addr[#port]`, `-4` / `-6`, and optional DoT (`+tls`) / DoH (`+https`, `+https-get`).
+- **Wire codec:** Zero-copy `PacketView<'a>` with loop-safe compression pointer decoding (max 128 jumps) and presentation formatters for 34 named record types (`A`, `AAAA`, `NS`, `CNAME`, `SOA`, `PTR`, `HINFO`, `MX`, `TXT`, `RP`, `LOC`, `SRV`, `NAPTR`, `OPT`, `DS`, `SSHFP`, `RRSIG`, `NSEC`, `DNSKEY`, `NSEC3`, `NSEC3PARAM`, `TLSA`, `SMIMEA`, `CSYNC`, `ZONEMD`, `SVCB`, `HTTPS`, `SPF`, `TSIG`, `IXFR`, `AXFR`, `ANY`, `URI`, `CAA`) plus RFC 3597 `TYPE<n>` / `\#`.
+- **Auth, EDNS0 & IDNA:** Pure-Rust RFC 8945 TSIG signing & verification (`-y [alg:]name:b64`, `hmac-sha256`/`384`/`512`), DNS Cookies (`+cookie`, RFC 7873), `0x20` case randomization (`+0x20`), IDNA2008 Punycode (RFC 3492), `+dnssec`, `+edns[=0]` / `+noedns`, `+bufsize=`, `+nsid`, `+subnet=ip/prefix`, `EDE` (RFC 8914), `+ttlunits`, `+search`, `-f` batch files, and `+json`.
+- **System resolver discovery:** Parses `/etc/resolv.conf` (`search`, `domain`, `ndots`, `timeout`, `attempts`, `use-vc`, safe IPv6 `%zone`) on Unix and uses a 4-tier zero-`unsafe` discovery chain on Windows (`Get-DnsClientServerAddress`, `netsh`, registry, `ipconfig /all`).
+- **Compatibility details:** `DS`, `SMIMEA`, and `ZONEMD` hex digests print contiguously without BIND9's visual 56-character space wrap. See [COMPATIBILITY.md](COMPATIBILITY.md) and the upstream [BIND9 `dig` manual](https://bind9.readthedocs.io/en/latest/manpages.html#dig-dns-lookup-utility).
 
 ## Testing & Verification
 
 | Suite | Scope | Result |
 | :--- | :--- | :--- |
-| `cargo test --release` (ARM64 Linux) | 7 unit tests + 4 RFC conformance integration tests | 11/11 passed |
-| `cargo test --release` (x86_64 WSL2) | 7 unit tests + 4 RFC conformance integration tests | 11/11 passed |
-| `cargo test --release` (Windows 11) | 6 native unit tests (Unix `resolv.conf` test cfg-gated) | 6/6 passed |
-| `tests/diff_vs_dig.py` (ARM64 Linux) | 24 differential cases vs BIND9 `dig` | 24/24 passed |
-| `tests/diff_vs_dig.py` (Celeron J4105 `musl` & `gnu`) | 24 differential cases vs BIND9 `dig` (no AVX/AVX2) | 24/24 passed (both) |
-| `tests/diff_vs_dig.py` (i7-6700HQ `musl`) | 24 differential cases vs BIND9 `dig` | 24/24 passed |
-
-We also ran live checks against `1.1.1.1` on Linux (`A`, `-x`, `+dnssec`, `+trace`) and Windows 11 (`A`, `-x`, `+dnssec`, `+json`, and default resolver discovery without `@server`).
+| `cargo test --release` (x86_64 Linux) | 15 unit tests + 10 RFC/feature integration tests | 25/25 passed |
+| `cargo test --release --all-features` (x86_64 Linux) | Unit, RFC, feature, loopback DoT/DoH POST/GET, SIMD, and Landlock+seccomp probes | 26/26 passed |
+| `tests/diff_vs_dig.py` (ARM64 Cortex-A76, `--features simd`) | 38 differential cases vs BIND9 `dig` (NEON + ARMv8 SHA2) | 38/38 passed |
+| `tests/diff_vs_dig.py` (Intel Celeron J4105 `musl`, `--features simd`) | 38 differential cases vs BIND9 `dig` (`SSSE3` + `SHA-NI`, no AVX/AVX2) | 38/38 passed |
+| `cargo test --release` (Windows 11) | Native unit tests (Unix `resolv.conf` test cfg-gated) | Passed |
 
 ## Help Us Test & License
 
-`qdig` is pre-1.0. If a record type prints differently from BIND9 `dig`, or if a query flag you rely on in scripts is missing, open an issue with the exact `qdig` command, OS/architecture, and expected output (redact any private hostnames or internal IPs). Report security bugs privately as described in [SECURITY.md](SECURITY.md).
+`qdig` is pre-1.0. If a record type prints differently from `dig`, or if a query flag you rely on in scripts is missing, open an issue with the exact `qdig` command, OS/architecture, and expected output (redact any private hostnames or internal IPs). Report security bugs privately as described in [SECURITY.md](SECURITY.md).
 
 Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.

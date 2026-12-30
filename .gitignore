@@ -1,3 +1,4 @@
 /target
+/dist
 *.orig
 .DS_Store

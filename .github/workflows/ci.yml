@@ -22,19 +22,24 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y dnsutils
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Zero-unsafe check
+      - name: Clippy (default and all features)
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
+      - name: Zero-unsafe check (core crate)
         run: "! rg -n 'unsafe\\s*\\{|unsafe\\s+fn' src/"
-      - name: Test (release)
-        run: cargo test --release
+      - name: Test (default, simd, and all features)
+        run: |
+          cargo test --release
+          cargo test --release --features simd
+          cargo test --release --all-features
       - name: Build release
         run: cargo build --release
-      - name: Differential parity vs dig
+      - name: Differential parity vs dig (38 cases)
         run: python3 tests/diff_vs_dig.py target/release/qdig
 
   linux-arm64:
-    name: Linux ARM64 (test, diff)
+    name: Linux ARM64 (test, simd, diff)
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -42,15 +47,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install BIND9 dig for parity suite
         run: sudo apt-get update && sudo apt-get install -y dnsutils
-      - name: Test (release)
-        run: cargo test --release
-      - name: Build release
-        run: cargo build --release
-      - name: Differential parity vs dig
+      - name: Test (default and simd)
+        run: |
+          cargo test --release
+          cargo test --release --features simd
+      - name: Build release (with simd)
+        run: cargo build --release --features simd
+      - name: Differential parity vs dig (38 cases)
         run: python3 tests/diff_vs_dig.py target/release/qdig
 
   linux-musl:
-    name: Linux x86_64 static musl (build, diff)
+    name: Linux x86_64 static musl (build, simd, diff)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,14 +67,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install musl-tools and BIND9 dig
         run: sudo apt-get update && sudo apt-get install -y musl-tools dnsutils
-      - name: Build static musl binary
+      - name: Build static musl binary (with simd)
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build --release --target x86_64-unknown-linux-musl
+        run: cargo build --release --target x86_64-unknown-linux-musl --features simd
       - name: Verify static linking
         run: ldd target/x86_64-unknown-linux-musl/release/qdig 2>&1 | grep -Eq 'statically linked|not a dynamic executable'
-      - name: Differential parity vs dig (musl)
+      - name: Differential parity vs dig (38 cases, musl)
         run: python3 tests/diff_vs_dig.py target/x86_64-unknown-linux-musl/release/qdig
 
   windows-x86_64:

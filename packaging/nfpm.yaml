@@ -1,0 +1,16 @@
+name: "qdig"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "net"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Zero-dependency, zero-copy Rust DNS query CLI with dig-compatible flags and structured JSON output"
+homepage: "https://github.com/gtfostudios/qdig"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: "${PKG_BIN_PATH}"
+    dst: "/usr/bin/qdig"
+    file_info:
+      mode: 0755

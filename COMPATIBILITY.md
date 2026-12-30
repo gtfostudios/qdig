@@ -1,6 +1,6 @@
 # Compatibility with BIND9 `dig`
 
-`qdig` targets the everyday debugging and scripting surface of BIND9 `dig` rather than its full enterprise feature set. Upstream references:
+`qdig` is an independent RFC-first DNS client that targets drop-in compatibility with the everyday debugging and scripting surface of BIND9 `dig`. Upstream references:
 
 - BIND9 `dig` manual: https://bind9.readthedocs.io/en/latest/manpages.html#dig-dns-lookup-utility
 - DNS base protocol: [RFC 1035](https://datatracker.ietf.org/doc/html/rfc1035)
@@ -26,13 +26,14 @@ Arguments are accepted in any order (matching `dig`). Bare `qdig` queries `. NS`
 | `@server` | Target server IP, hostname, or IPv6 `%zone` | Quote as `"@1.1.1.1"` in Windows PowerShell |
 | `-x <ip>` | Reverse `PTR` lookup | Supports IPv4 (`in-addr.arpa.`) and IPv6 (`ip6.arpa.`) |
 | `-f <file>` | Batch query file (`-` for stdin) | Exits `8` (`QdigError::BatchError`) on read/parse error |
-| `-p <port>` | Destination port | Default `53` (`853` for `+tls`, `443` for `+https`) |
+| `-p <port>` | Destination port | Default `53` (`853` for `+tls`, `443` for `+https` / `+https-get`) |
 | `-t <type>` | Query type | 34 named types (incl. `AXFR`/`IXFR`/`TSIG`) plus `TYPE<n>` |
 | `-c <class>` | Query class | `IN`, `CH`, `HS` (and `CLASS<n>` in wire parser) |
 | `-q <name>` | Explicit query name | Automatic IDNA2008 Punycode (`xn--`) conversion |
 | `-b <addr[#port]>` | Local bind IP and optional port | Works on UDP; emits stderr warning on TCP/`TC=1`/DoT/DoH |
 | `-y [alg:]name:b64` | TSIG signing & verification | Pure-Rust `hmac-sha256` (default), `hmac-sha384`, `hmac-sha512` |
 | `-4` / `-6` | Force IPv4 or IPv6 | Filters `@server`, system nameservers, and `+trace` root hints |
+| `--sandbox` | Linux `Landlock` + `W^X` `seccomp-bpf` confinement | `qdig` extension; requires `--features sandbox` |
 | `-v`, `-V`, `--version` | Print `qdig <version>` and exit `0` | Matches script version checks |
 | `-h`, `--help` | Print usage text and exit `0` | Concise summary |
 
@@ -40,11 +41,11 @@ Arguments are accepted in any order (matching `dig`). Bare `qdig` queries `. NS`
 
 | Option | Behavior |
 | :--- | :--- |
-| `+short` / `+noshort` | Answer RDATA only (includes `CNAME` hops like `dig +short`) |
+| `+short` / `+noshort` | Answer RDATA only (includes `CNAME` hops, all records on `ANY`/`AXFR`/`IXFR`, and `RRSIG` under `+dnssec`) |
 | `+all` / `+noall` | Toggle all text output sections |
 | `+[no]cmd`, `+[no]comments`, `+[no]question`, `+[no]answer`, `+[no]authority`, `+[no]additional`, `+[no]stats` | Per-section toggles |
 | `+[no]tcp` / `+[no]vc` | Force TCP transport (two-byte length prefix, `TCP_NODELAY`) |
-| `+[no]keepopen` | Reuse persistent TCP connections across batch/multi-query invocations |
+| `+[no]keepopen` | Reuse persistent TCP, DoT, and HTTP/1.1 Keep-Alive DoH connections across batch/multi-query invocations |
 | `+[no]ignore` | Disable automatic TCP retry on `TC=1` |
 | `+[no]search` | Expand `/etc/resolv.conf` `search`/`domain` list respecting `ndots` (default off) |
 | `+[no]dnssec` | Set EDNS `DO` bit (implies `+edns`) |
@@ -58,13 +59,14 @@ Arguments are accepted in any order (matching `dig`). Bare `qdig` queries `. NS`
 | `+subnet=<ip/prefix>` | Send EDNS Client Subnet (RFC 7871) |
 | `+[no]tls` | DNS-over-TLS (RFC 7858; requires `--features tls`) |
 | `+https[=path]` / `+nohttps` | DNS-over-HTTPS POST (RFC 8484; default `/dns-query`; requires `--features tls`) |
+| `+https-get[=path]` / `+nohttps-get` | DNS-over-HTTPS GET using `base64url` (`?dns=...`, RFC 8484 §4.1; requires `--features tls`) |
 | `+tls-hostname=<name>` | Override TLS SNI / certificate verification hostname |
 | `+time=<sec>` | Timeout per attempt (fractional seconds allowed, default `5`) |
 | `+tries=<n>` | Total UDP/TCP attempts (default `3`, minimum `1`) |
 | `+retry=<n>` | Retry count (`tries = retry + 1`) |
 | `+[no]ttlunits` | Render TTLs as compact durations (`1d2h3m4s`) |
 | `+[no]trace` | Iterative delegation trace from `@server` or built-in IPv4/IPv6 root hints (20-hop limit) |
-| `+[no]json` | Emit structured single-line JSON including `nsid`, `ede`, `cookie`, and `tsig` metadata |
+| `+[no]json` | Emit structured single-line JSON including `nsid`, `ede`, `cookie`, and `tsig` metadata (`qdig` extension) |
 
 ## Supported Record Types
 
@@ -82,9 +84,9 @@ Arguments are accepted in any order (matching `dig`). Bare `qdig` queries `. NS`
 
 ## Intentional Differences & Deltas
 
-- **Optional TLS feature:** Default builds stay strictly zero external dependencies and `#![forbid(unsafe_code)]`. Building with `--features tls` enables DoT (`+tls`) and DoH (`+https`) via `rustls` (`ring`), `rustls-pki-types`, and `webpki-roots`.
-- **`-b` on TCP transports:** Standard library `std::net::TcpStream` cannot pre-bind a local address without OS FFI. `-b` binds UDP sockets directly and emits an explicit stderr warning whenever combined with `+tcp`, `TC=1` TCP fallback, `AXFR`/`IXFR`, `+tls`, or `+https`.
-- **`DS` digest whitespace:** `qdig` prints contiguous uppercase hex so scripts can parse digests without stripping whitespace.
+- **Optional features (`simd`, `tls`, `sandbox`):** Default builds stay strictly zero external dependencies and `#![forbid(unsafe_code)]`. Building with `--features simd` adds quarantined zero-dep runtime SIMD kernels (`crates/qdig-simd`), `--features tls` enables DoT/DoH via `rustls`, and `--features sandbox` enables Linux `--sandbox` self-confinement (`crates/qdig-sandbox`).
+- **`-b` on TCP/TLS transports:** Standard library `std::net::TcpStream` cannot pre-bind a local address without OS FFI. `-b` binds UDP sockets directly and emits an explicit stderr warning whenever combined with `+tcp`, `TC=1` TCP fallback, `AXFR`/`IXFR`, `+tls`, `+https`, or `+https-get`.
+- **Hex digest whitespace (`DS`, `SMIMEA`, `ZONEMD`):** `qdig` prints contiguous uppercase hex so scripts can parse digests without stripping BIND9's visual 56-character space wrap.
 - **IPv6 `%zone` handling:** Scoped nameservers such as `fe80::1%eth0` are never stripped into bare unroutable addresses. Numeric scope IDs resolve everywhere, and Linux resolves interface names via `/sys/class/net/<iface>/ifindex` with zero `unsafe`.
 - **Root hints for `+trace`:** Built-in hints cover `a` through `f.root-servers.net` for both IPv4 and IPv6, filtered by `-4` / `-6`.
 - **Windows DNS discovery:** Uses PowerShell `Get-DnsClientServerAddress`, then `netsh`, then registry (`NameServer`/`DhcpNameServer`), and finally `ipconfig /all` (zero `unsafe` FFI). Falls back to `1.1.1.1` on Windows (`127.0.0.1` / `::1` on Unix).
@@ -94,5 +96,5 @@ Arguments are accepted in any order (matching `dig`). Bare `qdig` queries `. NS`
 
 - `+yaml` output mode and `SIG(0)` (`-k`) key-file signing
 - DNSCrypt / DoQ (DNS-over-QUIC)
-- Full cryptographic DNSSEC chain validation (use `delv` or a validating resolver; `qdig` sets `DO` and displays `AD`, `RRSIG`, `DNSKEY`, `DS`, `NSEC`, `NSEC3`)
+- Full cryptographic DNSSEC chain validation (use `delv` or a validating local resolver; `qdig` sets `DO` and displays `AD`, `RRSIG`, `DNSKEY`, `DS`, `NSEC`, `NSEC3`)
 - Pre-binding local source IP (`-b`) on TCP/TLS sockets without adding `unsafe` / `socket2`
