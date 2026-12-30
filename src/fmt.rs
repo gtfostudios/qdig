@@ -25,6 +25,10 @@ pub fn render_exchange_into(
     pkt: &PacketView<'_>,
     out: &mut String,
 ) {
+    if cfg.display.ai {
+        render_ai_into(cfg, res, pkt, out);
+        return;
+    }
     if cfg.display.json {
         render_json_into(res, pkt, out);
         return;
@@ -390,5 +394,301 @@ fn write_json_rrs(
         pkt.format_rdata_into(rr, scratch);
         json_escape_into(scratch, out);
         out.push_str("\"}");
+    }
+}
+
+/// Emits token-lean, single-line-safe AI-compact DNS output (`@qdig` scalar header +
+/// non-empty `#answer`/`#authority`/`#additional` TSV tables + optional `> omitted=...` receipt).
+fn render_ai_into(
+    cfg: &Config,
+    res: &ExchangeResult,
+    pkt: &PacketView<'_>,
+    out: &mut String,
+) {
+    let h = &pkt.header;
+    let qname = pkt
+        .questions
+        .first()
+        .map_or(cfg.qname.as_str(), |q| q.name.as_str());
+    let qtype = pkt
+        .questions
+        .first()
+        .map_or(cfg.qtype, |q| q.qtype);
+    let qclass = pkt
+        .questions
+        .first()
+        .map_or(cfg.qclass, |q| q.qclass);
+
+    // 1. Single-line `@qdig` summary header with explicit units and diagnostic flags
+    out.push_str("@qdig q=");
+    push_tsv_sanitized(out, qname, 128);
+    let _ = write!(out, " type={}", type_name_cow(qtype));
+    if qclass != crate::wire::CLASS_IN {
+        let _ = write!(out, " class={}", class_name_cow(qclass));
+    }
+    let _ = write!(out, " status={} flags=", rcode_name(h.rcode));
+    write_flags_csv_into(h, out);
+    let _ = write!(
+        out,
+        " proto={} srv={}#{} ms={} size={}",
+        res.proto.as_str(),
+        res.server_addr.ip(),
+        res.server_addr.port(),
+        res.elapsed.as_millis(),
+        res.bytes.len(),
+    );
+    if res.truncated_fallback {
+        out.push_str(" tc_retry=tcp");
+    }
+    if let Some(edns) = &pkt.edns {
+        let _ = write!(
+            out,
+            " edns={}/{}{}",
+            edns.version,
+            edns.udp_size,
+            if edns.do_bit { "+do" } else { "" }
+        );
+        if let Some(nsid) = &edns.nsid {
+            out.push_str(" nsid=");
+            let mut nsid_s = String::with_capacity(nsid.len());
+            write_ascii_preview_into(nsid, &mut nsid_s);
+            push_tsv_sanitized(out, &nsid_s, 48);
+        }
+        if let Some((code, text)) = edns.ede.first() {
+            let _ = write!(out, " ede={code}");
+            if !text.is_empty() {
+                out.push(':');
+                push_tsv_sanitized(out, text, 48);
+            }
+        }
+    }
+    if let Some(tsig) = &pkt.tsig {
+        let status = match res.tsig_verified {
+            Some(true) => "verified",
+            Some(false) => "failed",
+            None => rcode_name(tsig.error),
+        };
+        let _ = write!(out, " tsig={status}");
+    }
+    out.push('\n');
+
+    // 2. Emit non-empty RR sections as bounded, sanitized TSV tables
+    let max_rr = cfg.display.max_rr.max(1);
+    let max_rdata = cfg.display.max_rdata.max(16);
+    let mut rdata_scratch = String::with_capacity(128);
+    let mut total_omitted = 0usize;
+    let mut max_section_len = 0usize;
+
+    let sections: [(&str, bool, &[RrView<'_>]); 3] = [
+        ("answer", cfg.display.answer, &pkt.answers),
+        ("authority", cfg.display.authority, &pkt.authority),
+        ("additional", cfg.display.additional, &pkt.additional),
+    ];
+
+    for (sec_name, enabled, rrs) in sections {
+        if !enabled || rrs.is_empty() {
+            continue;
+        }
+        let total = rrs.len();
+        let shown = total.min(max_rr);
+        if total > shown {
+            total_omitted += total - shown;
+            max_section_len = max_section_len.max(total);
+        }
+        let _ = writeln!(out, "#{sec_name}[{shown}/{total}]\tname\tttl\ttype\tdata");
+        for rr in rrs.iter().take(shown) {
+            push_tsv_sanitized(out, &rr.name, 128);
+            let _ = write!(out, "\t{}\t{}\t", rr.ttl, type_name_cow(rr.rtype));
+            rdata_scratch.clear();
+            pkt.format_rdata_into(rr, &mut rdata_scratch);
+            push_tsv_middle_truncated(out, &rdata_scratch, max_rdata);
+            out.push('\n');
+        }
+    }
+
+    // 3. Emit explicit omission receipt only when records were clipped
+    if total_omitted > 0 {
+        let _ = writeln!(
+            out,
+            "> omitted={total_omitted} next=\"--max-rr {max_section_len} | +json\""
+        );
+    }
+}
+
+fn write_flags_csv_into(h: &crate::wire::Header, out: &mut String) {
+    let mut first = true;
+    for (set, name) in [
+        (h.qr, "qr"),
+        (h.aa, "aa"),
+        (h.tc, "tc"),
+        (h.rd, "rd"),
+        (h.ra, "ra"),
+        (h.ad, "ad"),
+        (h.cd, "cd"),
+    ] {
+        if set {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(name);
+        }
+    }
+    if first {
+        out.push('-');
+    }
+}
+
+#[inline]
+fn push_tsv_safe_char(out: &mut String, ch: char) {
+    if ch == '\t' || ch == '\n' || ch == '\r' || ch.is_control() {
+        out.push(' ');
+    } else {
+        out.push(ch);
+    }
+}
+
+fn push_tsv_sanitized(out: &mut String, s: &str, max_chars: usize) {
+    let mut written = 0usize;
+    let keep = max_chars.saturating_sub(1);
+    let mut iter = s.chars().peekable();
+    while let Some(ch) = iter.next() {
+        if written == keep && iter.peek().is_some() {
+            out.push('~');
+            return;
+        }
+        push_tsv_safe_char(out, ch);
+        written += 1;
+        if written >= max_chars {
+            return;
+        }
+    }
+}
+
+fn push_tsv_middle_truncated(out: &mut String, s: &str, max_chars: usize) {
+    let total = s.chars().count();
+    if total <= max_chars {
+        for ch in s.chars() {
+            push_tsv_safe_char(out, ch);
+        }
+        return;
+    }
+    let budget = max_chars.saturating_sub(1);
+    let head = (budget * 6) / 10;
+    let tail = budget - head;
+    let skip = total - head - tail;
+    let mut iter = s.chars();
+    for _ in 0..head {
+        if let Some(ch) = iter.next() {
+            push_tsv_safe_char(out, ch);
+        }
+    }
+    out.push('~');
+    for ch in iter.skip(skip) {
+        push_tsv_safe_char(out, ch);
+    }
+}
+
+#[cfg(test)]
+mod ai_tests {
+    use super::*;
+    use crate::net::Proto;
+    use crate::wire::{EdnsInfo, Header, Question, RrView, CLASS_IN, TYPE_A, TYPE_NS, TYPE_TXT};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    #[test]
+    fn renders_ai_multi_section_with_omission_and_sanitization() {
+        let mut cfg = Config::default();
+        cfg.display.ai = true;
+        cfg.display.max_rr = 1;
+        cfg.display.max_rdata = 32;
+
+        let res = ExchangeResult {
+            bytes: vec![0u8; 96],
+            elapsed: Duration::from_millis(7),
+            server_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+            server_label: "1.1.1.1".into(),
+            proto: Proto::Udp,
+            truncated_fallback: false,
+            sent_cookie: None,
+            tsig_verified: None,
+            tsig_error: None,
+            warnings: Vec::new(),
+        };
+
+        let pkt = PacketView {
+            raw: &[],
+            header: Header {
+                id: 1,
+                qr: true,
+                opcode: 0,
+                aa: false,
+                tc: false,
+                rd: true,
+                ra: true,
+                ad: false,
+                cd: false,
+                rcode: 0,
+                qdcount: 1,
+                ancount: 2,
+                nscount: 1,
+                arcount: 0,
+            },
+            questions: vec![Question {
+                name: "example.com.".into(),
+                qtype: TYPE_A,
+                qclass: CLASS_IN,
+            }],
+            answers: vec![
+                RrView {
+                    name: "example.com.".into(),
+                    rtype: TYPE_A,
+                    rclass: CLASS_IN,
+                    ttl: 300,
+                    rdata: &[93, 184, 216, 34],
+                    rdata_offset: 0,
+                },
+                RrView {
+                    name: "example.com.".into(),
+                    rtype: TYPE_TXT,
+                    rclass: CLASS_IN,
+                    ttl: 60,
+                    rdata: b"\x04abcd",
+                    rdata_offset: 0,
+                },
+            ],
+            authority: vec![RrView {
+                name: "example.com.".into(),
+                rtype: TYPE_NS,
+                rclass: CLASS_IN,
+                ttl: 3600,
+                rdata: b"\x03ns1\x07example\x03com\x00",
+                rdata_offset: 0,
+            }],
+            additional: Vec::new(),
+            edns: Some(EdnsInfo {
+                udp_size: 1232,
+                ext_rcode: 0,
+                version: 0,
+                do_bit: false,
+                nsid: None,
+                cookie: None,
+                ede: Vec::new(),
+            }),
+            tsig: None,
+        };
+
+        let rendered = render_exchange(&cfg, &res, &pkt);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines[0],
+            "@qdig q=example.com. type=A status=NOERROR flags=qr,rd,ra proto=UDP srv=1.1.1.1#53 ms=7 size=96 edns=0/1232"
+        );
+        assert_eq!(lines[1], "#answer[1/2]\tname\tttl\ttype\tdata");
+        assert_eq!(lines[2], "example.com.\t300\tA\t93.184.216.34");
+        assert_eq!(lines[3], "#authority[1/1]\tname\tttl\ttype\tdata");
+        assert_eq!(lines[4], "example.com.\t3600\tNS\tns1.example.com.");
+        assert_eq!(lines[5], "> omitted=1 next=\"--max-rr 2 | +json\"");
     }
 }

@@ -37,10 +37,16 @@ where
     W: Write,
     E: Write,
 {
-    let parsed = match Config::parse_multi(args) {
+    let raw_args: Vec<String> = args.into_iter().collect();
+    let want_ai_err = raw_args.iter().any(|a| a == "--ai" || a.eq_ignore_ascii_case("+ai"));
+    let parsed = match Config::parse_multi(raw_args) {
         Ok(c) => c,
         Err(err) => {
-            let _ = writeln!(stderr, ";; {err}");
+            if want_ai_err {
+                let _ = writeln!(stderr, "!err usage: {err}");
+            } else {
+                let _ = writeln!(stderr, ";; {err}");
+            }
             return err.exit_code();
         }
     };
@@ -110,6 +116,14 @@ fn emit_warnings<E: Write>(warnings: &[String], stderr: &mut E) {
     }
 }
 
+fn write_err<E: Write>(cfg: &Config, stderr: &mut E, err: &crate::error::QdigError) {
+    if cfg.display.ai {
+        let _ = writeln!(stderr, "!err dns: {err}");
+    } else {
+        let _ = writeln!(stderr, ";; {err}");
+    }
+}
+
 fn run_one_query<W: Write, E: Write>(
     cfg: &Config,
     pool: &mut TcpPool,
@@ -121,7 +135,7 @@ fn run_one_query<W: Write, E: Write>(
         let hops = match net::execute_trace(cfg) {
             Ok(h) => h,
             Err(err) => {
-                let _ = writeln!(stderr, ";; {err}");
+                write_err(cfg, stderr, &err);
                 return err.exit_code();
             }
         };
@@ -134,7 +148,7 @@ fn run_one_query<W: Write, E: Write>(
                     let _ = stdout.write_all(out_buf.as_bytes());
                 }
                 Err(err) => {
-                    let _ = writeln!(stderr, ";; {err}");
+                    write_err(cfg, stderr, &err);
                     return err.exit_code();
                 }
             }
@@ -151,7 +165,7 @@ fn run_one_query<W: Write, E: Write>(
             let _ = stdout.write_all(out_buf.as_bytes());
         });
         if let Err(err) = res {
-            let _ = writeln!(stderr, ";; {err}");
+            write_err(cfg, stderr, &err);
             return err.exit_code();
         }
         return 0;
@@ -160,7 +174,7 @@ fn run_one_query<W: Write, E: Write>(
     let res = match net::execute_query_with_pool(cfg, pool) {
         Ok(r) => r,
         Err(err) => {
-            let _ = writeln!(stderr, ";; {err}");
+            write_err(cfg, stderr, &err);
             return err.exit_code();
         }
     };
@@ -168,7 +182,7 @@ fn run_one_query<W: Write, E: Write>(
     let pkt = match PacketView::parse(&res.bytes) {
         Ok(p) => p,
         Err(err) => {
-            let _ = writeln!(stderr, ";; {err}");
+            write_err(cfg, stderr, &err);
             return err.exit_code();
         }
     };

@@ -36,6 +36,9 @@ pub struct DisplayOpts {
     pub short: bool,
     pub ttlunits: bool,
     pub json: bool,
+    pub ai: bool,
+    pub max_rr: usize,
+    pub max_rdata: usize,
 }
 
 impl Default for DisplayOpts {
@@ -51,6 +54,9 @@ impl Default for DisplayOpts {
             short: false,
             ttlunits: false,
             json: false,
+            ai: false,
+            max_rr: 20,
+            max_rdata: 160,
         }
     }
 }
@@ -168,6 +174,9 @@ pub fn help_text() -> String {
            -b <addr[#port]>       Source IP address (UDP; warns on TCP/fallback)\n\
            -y [alg:]name:secret   TSIG key (hmac-sha256, hmac-sha384, hmac-sha512)\n\
            -4 / -6                Force IPv4 or IPv6\n\
+           --ai                   Token-lean AI-compact output (alias: +ai)\n\
+           --max-rr <N>           Max records per section in --ai mode (default: 20)\n\
+           --max-rdata <chars>    Max RDATA width in --ai mode (default: 160, min: 16)\n\
            --sandbox              Enable Linux Landlock + W^X seccomp (--features sandbox)\n\
            -v, -V, --version      Print version and exit\n\
            -h, --help             Print this help and exit\n\
@@ -285,6 +294,42 @@ impl Config {
                 cfg.ip_version = IpVersion::V4;
             } else if arg == "-6" {
                 cfg.ip_version = IpVersion::V6;
+            } else if arg == "--ai" {
+                cfg.display.ai = true;
+            } else if arg == "--max-rr" {
+                let v = take_flag_val("", &mut iter, "--max-rr")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| QdigError::Usage(format!("invalid --max-rr: {v}")))?;
+                if n == 0 {
+                    return Err(QdigError::Usage("--max-rr must be >= 1".into()));
+                }
+                cfg.display.max_rr = n;
+            } else if let Some(v) = arg.strip_prefix("--max-rr=") {
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| QdigError::Usage(format!("invalid --max-rr: {v}")))?;
+                if n == 0 {
+                    return Err(QdigError::Usage("--max-rr must be >= 1".into()));
+                }
+                cfg.display.max_rr = n;
+            } else if arg == "--max-rdata" {
+                let v = take_flag_val("", &mut iter, "--max-rdata")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| QdigError::Usage(format!("invalid --max-rdata: {v}")))?;
+                if n < 16 {
+                    return Err(QdigError::Usage("--max-rdata must be >= 16".into()));
+                }
+                cfg.display.max_rdata = n;
+            } else if let Some(v) = arg.strip_prefix("--max-rdata=") {
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| QdigError::Usage(format!("invalid --max-rdata: {v}")))?;
+                if n < 16 {
+                    return Err(QdigError::Usage("--max-rdata must be >= 16".into()));
+                }
+                cfg.display.max_rdata = n;
             } else if arg == "--sandbox" {
                 #[cfg(not(feature = "sandbox"))]
                 {
@@ -384,6 +429,11 @@ impl Config {
             }
             if cfg.display.json {
                 prev.display.json = true;
+            }
+            if cfg.display.ai {
+                prev.display.ai = true;
+                prev.display.max_rr = cfg.display.max_rr;
+                prev.display.max_rdata = cfg.display.max_rdata;
             }
             if cfg.display.ttlunits {
                 prev.display.ttlunits = true;
@@ -817,6 +867,8 @@ fn parse_plus(cfg: &mut Config, raw: &str) -> Result<(), QdigError> {
         "notrace" => cfg.trace = false,
         "json" => cfg.display.json = true,
         "nojson" => cfg.display.json = false,
+        "ai" => cfg.display.ai = true,
+        "noai" => cfg.display.ai = false,
         other => return Err(QdigError::Usage(format!("Invalid option: +{other}"))),
     }
     Ok(())
